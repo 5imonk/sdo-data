@@ -1,0 +1,299 @@
+# Cuts for sdostream-clust-eval. Checksums are of the upstream bytes.
+# Derived ARFF files stay in external/ and are gitignored.
+#
+# Id column (checked 2026-12-13 on the first lines of CoverType.txt,
+# INSECTS.txt and Sensor.txt, Zenodo record 8210331): column 0 is a running
+# index 0, 1, 2, … equal to the row number, then the features, then the class.
+# The files are whitespace-separated. fetch.py drops column 0 only after every
+# kept row matches that index, and aborts otherwise. A leftover id would
+# min-max into a time axis in the feature space. The same record also contains
+# KDD99_F.txt, Dim-*.txt and EDS*.txt; those are not cuts.
+
+[providers.sesame]
+task = "cluster"
+license = "CC-BY-4.0"
+license_url = "https://creativecommons.org/licenses/by/4.0/"
+record = "https://zenodo.org/records/8210331"
+doi = "10.5281/zenodo.8210331"
+max_rows = 80000
+id_column = 0
+smoke_bytes = 65536
+
+[[providers.sesame.files]]
+id = "covertype"
+source = "CoverType.txt"
+url = "https://zenodo.org/api/records/8210331/files/CoverType.txt/content"
+bytes = 79125291
+md5 = "355705134fbbd5b16a2247e0939b8461"
+output = "external/covertype.arff"
+
+[[providers.sesame.files]]
+id = "insects"
+source = "INSECTS.txt"
+url = "https://zenodo.org/api/records/8210331/files/INSECTS.txt/content"
+bytes = 274230071
+md5 = "91aaf3ad5bfe4ea9bbc4c955b4d0f9b8"
+output = "external/insects.arff"
+
+[[providers.sesame.files]]
+id = "sensor"
+source = "Sensor.txt"
+url = "https://zenodo.org/api/records/8210331/files/Sensor.txt/content"
+bytes = 103124612
+md5 = "bd62859be2be5519e8e2a9a2421253cd"
+output = "external/sensor.arff"
+
+[providers.munich]
+task = "cluster"
+license = "ODbL-1.0"
+license_url = "https://opendatacommons.org/licenses/odbl/1-0/"
+record = "https://zenodo.org/records/16947276"
+doi = "10.5281/zenodo.16947276"
+# Placeholder. -1 would drop every row from ARI and from silhouette.
+class_value = 0
+hour_timezone = "Europe/Berlin"
+smoke_rows = 3000
+lat_min = 47.9
+lat_max = 48.4
+lon_min = 11.15
+lon_max = 11.9
+
+[[providers.munich.files]]
+id = "munich_mvgrad_2023-06"
+source = "sample_trips_mvgrad_june2023.csv"
+url = "https://zenodo.org/api/records/16947276/files/sample_trips_mvgrad_june2023.csv/content"
+bytes = 10407473
+md5 = "1af764d247e80bf90773f50597afa53a"
+rows = 95513
+output = "external/munich_mvgrad_2023-06.arff"
+
+[providers.skab]
+task = "outlier"
+license = "GPL-3.0-only"
+license_url = "https://www.gnu.org/licenses/gpl-3.0.html"
+repo = "https://github.com/waico/SKAB"
+commit = "b2c0d46c2971dcbfe71e26087b6d231998bb91c2"
+anomaly_column = "anomaly"
+positive_value = 1
+positive_class = -1
+negative_class = 0
+smoke_path = "data/valve1/0.csv"
+# anomaly-free/anomaly-free.csv has no anomaly column and is not a cut.
+drop_columns = ["datetime", "anomaly", "changepoint"]
+header = [
+  "datetime",
+  "Accelerometer1RMS",
+  "Accelerometer2RMS",
+  "Current",
+  "Pressure",
+  "Temperature",
+  "Thermocouple",
+  "Voltage",
+  "Volume Flow RateRMS",
+  "anomaly",
+  "changepoint",
+]
+
+[[providers.skab.files]]
+path = "data/other/1.csv"
+bytes = 70326
+blob = "1d5cb568fbd330367d3af3f57d2ffe37bc3d68b6"
+output = "external/skab/other_1.arff"
+
+[[providers.skab.files]]
+path = "data/other/10.csv"
+bytes = 124516
+blob = "ef35c57b869390be8ca1ddf9a6de518f86cd744c"
+output = "external/skab/other_10.arff"
+
+[[providers.skab.files]]
+path = "data/other/11.csv"
+bytes = 112720
+blob = "9887341c06a845f372f64ddc26cb3b71e2dd94c5"
+output = "external/skab/other_11.arff"
+
+[[providers.skab.files]]
+path = "data/other/12.csv"
+bytes = 99534
+blob = "5f1e94f1ff74992c92c632fee358299dd8a8bc85"
+output = "external/skab/other_12.arff"
+
+[[providers.skab.files]]
+path = "data/other/13.csv"
+bytes = 87634
+blob = "3a6a89a7c5e63d1a5beb6358748ba1aafed9456c"
+output = "external/skab/other_13.arff"
+
+[[providers.skab.files]]
+path = "data/other/14.csv"
+bytes = 85828
+blob = "c3934e4d80b842fb114711dbf586798d25f5c82e"
+output = "external/skab/other_14.arff"
+
+[[providers.skab.files]]
+path = "data/other/2.csv"
+bytes = 73661
+blob = "dd66fd4413c28890447d062a69759b42c06fbbb1"
+output = "external/skab/other_2.arff"
+
+[[providers.skab.files]]
+path = "data/other/3.csv"
+bytes = 107404
+blob = "42c6ba2e36ff3b7e25e4a90dfa6c25a93dc7ac82"
+output = "external/skab/other_3.arff"
+
+[[providers.skab.files]]
+path = "data/other/4.csv"
+bytes = 112334
+blob = "c453c17da21df13c6609d76df0dbfab2d4a62426"
+output = "external/skab/other_4.arff"
+
+[[providers.skab.files]]
+path = "data/other/5.csv"
+bytes = 108203
+blob = "f302805c7afb73e215cb9b8af874232720871678"
+output = "external/skab/other_5.arff"
+
+[[providers.skab.files]]
+path = "data/other/6.csv"
+bytes = 107422
+blob = "8fbda89f0245c38fee59bac9e7349394bb660d5d"
+output = "external/skab/other_6.arff"
+
+[[providers.skab.files]]
+path = "data/other/7.csv"
+bytes = 102054
+blob = "326c7b4f2f0beb430674e7328fcbc8daf22d4c9a"
+output = "external/skab/other_7.arff"
+
+[[providers.skab.files]]
+path = "data/other/8.csv"
+bytes = 107600
+blob = "2676697f46974ae32de8c1a9775a89431dc9e0ab"
+output = "external/skab/other_8.arff"
+
+[[providers.skab.files]]
+path = "data/other/9.csv"
+bytes = 108481
+blob = "5f7ec3c03b535dbafa1ed3d18e0f4679e0c4a69a"
+output = "external/skab/other_9.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/0.csv"
+bytes = 110346
+blob = "2ce187800cfc29a3fc533250b62149f68f55c0ee"
+output = "external/skab/valve1_0.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/1.csv"
+bytes = 110330
+blob = "d4ce8f6ed422f22efb2c2679f735fc3dd5ea60c5"
+output = "external/skab/valve1_1.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/10.csv"
+bytes = 110623
+blob = "a441bf8e7038af7cb52cd0e7005e9cbeccceb37e"
+output = "external/skab/valve1_10.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/11.csv"
+bytes = 110166
+blob = "026521ed3d29a0ca86845f3514260973c59d8571"
+output = "external/skab/valve1_11.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/12.csv"
+bytes = 110061
+blob = "51b0d94b3e53375a2eab9ef5ac85789e6e08afbc"
+output = "external/skab/valve1_12.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/13.csv"
+bytes = 110455
+blob = "fe426d4fc5d495d7c4abcab6d9ddc4fa100ea2a5"
+output = "external/skab/valve1_13.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/14.csv"
+bytes = 110181
+blob = "d1cab0dce9c90c1a47ff844cb6a16e66e2c2ef42"
+output = "external/skab/valve1_14.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/15.csv"
+bytes = 111352
+blob = "dc0813ec1163e1e43ae6947ce99556c90971cedd"
+output = "external/skab/valve1_15.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/2.csv"
+bytes = 103507
+blob = "70e2f50cbe6463c4dfcc95c6f6d40d67be94e7e5"
+output = "external/skab/valve1_2.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/3.csv"
+bytes = 110534
+blob = "2792f18d7832e79117725da7046a17a5f40f2dee"
+output = "external/skab/valve1_3.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/4.csv"
+bytes = 105634
+blob = "2cfb48e20657e00562e49ba5658a1ef304750404"
+output = "external/skab/valve1_4.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/5.csv"
+bytes = 111575
+blob = "65418bfb531d7e4ef894a0d6b00eac3a27b0dabd"
+output = "external/skab/valve1_5.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/6.csv"
+bytes = 111676
+blob = "3a3fd32f0f232fcfb31e9268629837a0c8228a58"
+output = "external/skab/valve1_6.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/7.csv"
+bytes = 105941
+blob = "3fb99f907437f4e0419e7737dd2619abe4b14a03"
+output = "external/skab/valve1_7.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/8.csv"
+bytes = 110305
+blob = "290ba1a262657e06ff04cee5a022655d0068e463"
+output = "external/skab/valve1_8.arff"
+
+[[providers.skab.files]]
+path = "data/valve1/9.csv"
+bytes = 110586
+blob = "4e57a96cb5739ceba6c2ca9318c1d5f43e3b80ff"
+output = "external/skab/valve1_9.arff"
+
+[[providers.skab.files]]
+path = "data/valve2/0.csv"
+bytes = 109156
+blob = "85ec83c9a4c3c2af065387466dc5d5b45758c8d9"
+output = "external/skab/valve2_0.arff"
+
+[[providers.skab.files]]
+path = "data/valve2/1.csv"
+bytes = 102680
+blob = "d2426c2390c2a5b14f973ff418a8becb8938c970"
+output = "external/skab/valve2_1.arff"
+
+[[providers.skab.files]]
+path = "data/valve2/2.csv"
+bytes = 109005
+blob = "a4c1abe69c1caedf0ccc9bd86d62bf421acc2b75"
+output = "external/skab/valve2_2.arff"
+
+[[providers.skab.files]]
+path = "data/valve2/3.csv"
+bytes = 96048
+blob = "12475370ef2d4817ce7158dcb42b4664442c8a41"
+output = "external/skab/valve2_3.arff"

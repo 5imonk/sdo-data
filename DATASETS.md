@@ -6,7 +6,7 @@ How this repo chooses a cut, what is already built, and which sources are waitin
 
 `sdostream-clust-eval` loads the whole stream as `Vec<f64>`. The feature matrix alone is `8 · n · d` bytes. About **one million rows** is one release run. A search wants **under a few hundred thousand**. A provider cannot stream a billion rows "on demand". The algorithm needs the matrix locally.
 
-The file is numeric ARFF. The last column is the class. Features are then min-max scaled to `[0, 1]`. Time is the row number `1…n`, not a column. An attribute named like a timestamp does not belong in the cut; the hour, when it is a real feature, is a number of its own.
+The file is numeric ARFF. The last column is the class. Features are then min-max scaled to `[0, 1]`. The eval stream today passes row numbers `1…n` into `learn`. A clock, when the source has one, is a separate column named `time` so a reader can keep it out of that matrix. See [Clocks](#clocks).
 
 Class `-1` is the outlier label. Outlier ROC uses it. ARI, NMI, and purity ignore it. A stream with no ground truth must use class `0`. Labeling every row `-1` would empty ARI and silhouette.
 
@@ -16,7 +16,7 @@ Drop, before the file is written:
 
 - A running id. After min-max it is a time axis in the feature space. Check the first rows, write the decision into `providers/manifest.toml`, and abort if a kept row does not match.
 - Features that are almost only present on attacks. They make a distance method look strong.
-- A timestamp column. Keep a derived hour or day when the clock is the point of the cut.
+- A raw timestamp string. When the stamp is a real per-row clock, write seconds since the first row of that file as attribute `time` (the first value is `0`). A clock that is not the stream order stays out; a derived hour or day can still be a feature.
 
 Identical coordinates (repeated GPS fixes, duplicate flows) are a reason to pass the eval noise dimension `e`. That flag stays in the eval run. The provider does not add a noise column.
 
@@ -32,9 +32,21 @@ Built by `python3 providers/fetch.py`. Details and commands: [README.md](README.
 | `external/insects.arff` | Same record. Concept drift (abrupt, gradual, incremental). The useful partner to the MDCgen families in `synthetic/`. First 80,000 rows. |
 | `external/sensor.arff` | Same record. Classic cluster labels. The full stream is on the order of two million rows; the cut is the first 80,000. |
 | `external/munich_mvgrad_2023-06.arff` | Zenodo 16947276, ODbL. One mode (MVG Rad) and one month, the published June 2023 sample, 95,513 rows. Features are start latitude, start longitude, and local hour. Class `0`. Score it with temporal silhouette and the scatter, not ARI. |
-| `external/skab/*.arff` | waico/SKAB. Short multivariate sensor runs with a point anomaly label. Anomaly `1` is class `-1`. `--task outlier`. One folder, so the eval list can offer the files as one glob. |
+| `external/skab/*.arff` | waico/SKAB. Short multivariate sensor runs with a point anomaly label. Anomaly `1` is class `-1`. Attribute `time` is seconds since the first `datetime` of that file. `--task outlier`. One folder, so the eval list can offer the files as one glob. |
 
 Same Zenodo record, not shipped: `KDD99_F.txt`, `Dim-*.txt`, `EDS*.txt`. KDD-99 is large, badly imbalanced, and a poor anomaly benchmark.
+
+## Clocks
+
+`sdostream` and `sdostream-clust` take timestamps as their own `f64` slice, next to the points. This repo can put that slice in the ARFF. The eval binary, as it stands, still builds `1…n` inside `learn` and does not read the column. `load_arff` treats every column except the class as a feature, so a run today min-maxes `time` into the geometry. `load_initial_arff` is the reader that already drops an attribute named `time` or `timestamp` and uses the first value as `t0`.
+
+| Cut | Clock in the source | In the ARFF |
+| --- | --- | --- |
+| Sesame (`covertype`, `insects`, `sensor`) | No clock. Column 0 is the running row index `0, 1, 2, …`. | Index dropped after it is checked. Row order is the stream. |
+| Munich | `starttime` and `endtime`, Unix seconds. Rows are grouped by vehicle, so the stamp jumps and is not one stream clock. | Hour of `starttime` in `Europe/Berlin` as feature `hour` (`0`–`23`). The stamps themselves are absent. |
+| SKAB | `datetime` on every row, `YYYY-MM-DD HH:MM:SS`. Each file is its own run of about 15–20 minutes. The step is usually one second. Every file also has gaps (often 2 seconds, sometimes tens or a few minutes). | Attribute `time`, whole seconds since the first stamp of **that file**, so row 0 is `0`. Gaps stay. `changepoint` stays dropped. Comment `time_origin` records the first stamp. |
+
+`t0` is per file. Valve runs sit one after another on the clock, and a shared origin would make the later files start at thousands of seconds. Each ARFF is its own stream.
 
 ## Adding the next one
 

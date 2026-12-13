@@ -42,7 +42,7 @@ The Sesame files are whitespace-separated `[id features class]`. Column 0 is a r
 
 Munich keeps `startlat`, `startlon`, and the hour of `starttime` in `Europe/Berlin`. The class is `0` on every row (a placeholder, not a label). Latitude stays in 47.9–48.4 and longitude in 11.15–11.9.
 
-SKAB keeps the sensor columns. `datetime` and `changepoint` are dropped. Anomaly `1` becomes class `-1`, otherwise `0`. `data/anomaly-free/` has no anomaly column and is skipped. Use `--task outlier`.
+SKAB keeps the sensor columns and adds `time`: whole seconds since the first `datetime` of that file, starting at `0`. Gaps in the source clock stay. `changepoint` is dropped. Anomaly `1` becomes class `-1`, otherwise `0`. `data/anomaly-free/` has no anomaly column and is skipped. Use `--task outlier`. The eval binary still feeds row numbers into `learn`; `time` is there for a reader that keeps it out of the feature matrix. See [DATASETS.md](DATASETS.md#clocks).
 
 Why these five, and what a later cut has to satisfy, is in [DATASETS.md](DATASETS.md).
 

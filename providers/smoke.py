@@ -543,12 +543,21 @@ def smoke_munich(spec: dict) -> None:
     print(f"smoke munich: {table.n_rows} rows, class 0, lat/lon inside the city box", flush=True)
 
 
-def parse_skab(path: Path, spec: dict) -> tuple[list[str], list[list[str]]]:
+def parse_skab(path: Path, spec: dict) -> tuple[list[str], list[list[str]], str]:
+    """Sensor columns, then `time` as seconds since the first datetime, then class.
+
+    Returns attribute names, rows, and the first timestamp as text (`time_origin`).
+    """
     import csv
+    from datetime import datetime
 
     drop = set(spec["drop_columns"])
     anomaly = spec["anomaly_column"]
     positive = float(spec["positive_value"])
+    time_column = spec["time_column"]
+    time_attribute = spec["time_attribute"]
+    time_format = spec["time_format"]
+    drop.add(time_column)
     with path.open(newline="") as handle:
         reader = csv.reader(handle, delimiter=";")
         try:
@@ -560,20 +569,41 @@ def parse_skab(path: Path, spec: dict) -> tuple[list[str], list[list[str]]]:
             raise ProviderError(f"{path}: header {header} != manifest")
         if anomaly not in header:
             raise ProviderError(f"{path}: no {anomaly} column")
+        if time_column not in header:
+            raise ProviderError(f"{path}: no {time_column} column")
         anomaly_at = header.index(anomaly)
+        time_at = header.index(time_column)
         keep = [i for i, name in enumerate(header) if name not in drop and i != anomaly_at]
         if not keep:
             raise ProviderError(f"{path}: no feature columns")
-        names = [arff_name(header[i]) for i in keep]
-        rows: list[list[str]] = []
+        parsed: list[tuple[list[str], datetime]] = []
         for record in reader:
             if not record or all(not cell.strip() for cell in record):
                 continue
             if len(record) != len(header):
-                raise ProviderError(f"{path}: ragged row {len(rows) + 1}")
-            label = spec["positive_class"] if float(record[anomaly_at]) == positive else spec["negative_class"]
-            rows.append([record[i].strip() for i in keep] + [str(int(label))])
-    return names, rows
+                raise ProviderError(f"{path}: ragged row {len(parsed) + 1}")
+            try:
+                stamp = datetime.strptime(record[time_at].strip(), time_format)
+            except ValueError as exc:
+                raise ProviderError(f"{path}: row {len(parsed) + 1} datetime {record[time_at]!r}") from exc
+            parsed.append((record, stamp))
+    if not parsed:
+        raise ProviderError(f"{path}: no data rows")
+    origin = parsed[0][1]
+    names = [arff_name(header[i]) for i in keep] + [time_attribute]
+    rows: list[list[str]] = []
+    previous = 0
+    for index, (record, stamp) in enumerate(parsed, start=1):
+        delta = (stamp - origin).total_seconds()
+        if abs(delta - round(delta)) > 1e-6:
+            raise ProviderError(f"{path}: row {index} is not a whole number of seconds from t0")
+        seconds = int(round(delta))
+        if seconds < previous:
+            raise ProviderError(f"{path}: row {index} time {seconds} is before {previous}")
+        previous = seconds
+        label = spec["positive_class"] if float(record[anomaly_at]) == positive else spec["negative_class"]
+        rows.append([record[i].strip() for i in keep] + [str(seconds), str(int(label))])
+    return names, rows, origin.strftime(time_format)
 
 
 def arff_name(source: str) -> str:
@@ -589,6 +619,35 @@ def arff_name(source: str) -> str:
     return name
 
 
+def attribute_names(path: Path) -> list[str]:
+    names: list[str] = []
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            stripped = line.strip()
+            if stripped.lower() == "@data":
+                break
+            if stripped.lower().startswith("@attribute "):
+                names.append(stripped.split()[1])
+    return names
+
+
+def assert_skab_time(table: ArffTable, attribute: str) -> None:
+    names = attribute_names(table.path)
+    if len(names) < 2 or names[-1] != "class" or names[-2] != attribute:
+        raise ProviderError(f"{table.path}: expected attribute {attribute} immediately before class")
+    if table.n_features != len(names) - 1:
+        raise ProviderError(f"{table.path}: feature count does not match the attribute list")
+    column = feature_column(table, table.n_features - 1)
+    if column[0] != 0.0:
+        raise ProviderError(f"{table.path}: time does not start at 0")
+    if any(abs(value - round(value)) > 1e-9 for value in column):
+        raise ProviderError(f"{table.path}: time is not a whole number of seconds")
+    if any(column[i] < column[i - 1] for i in range(1, len(column))):
+        raise ProviderError(f"{table.path}: time goes backwards")
+    if column[-1] <= 0:
+        raise ProviderError(f"{table.path}: time does not advance")
+
+
 def smoke_skab(spec: dict) -> None:
     folder = probe_dir("skab")
     source = spec["smoke_path"]
@@ -601,20 +660,30 @@ def smoke_skab(spec: dict) -> None:
         size=int(entry["bytes"]),
         blob=entry["blob"],
     )
-    names, rows = parse_skab(src, spec)
+    names, rows, origin = parse_skab(src, spec)
     dest = ensure_inside(folder / Path(skab_output_name(source)).name, folder)
     write_arff(
         dest,
         dest.stem,
         names,
         rows,
-        [("provider", "skab"), ("kind", "smoke"), ("source", source)],
+        [
+            ("provider", "skab"),
+            ("kind", "smoke"),
+            ("source", source),
+            ("time", "seconds since the first datetime of this file"),
+            ("time_origin", origin),
+        ],
     )
     table = load_arff(dest)
     labels = set(table.labels)
     if -1 not in labels or 0 not in labels:
         raise ProviderError(f"{dest.name}: classes are {sorted(labels)}, expected -1 and 0")
-    print(f"smoke skab: {Path(source).name} {table.n_rows} rows, classes {sorted(labels)}", flush=True)
+    assert_skab_time(table, spec["time_attribute"])
+    print(
+        f"smoke skab: {Path(source).name} {table.n_rows} rows, classes {sorted(labels)}, time 0..{int(feature_column(table, table.n_features - 1)[-1])}",
+        flush=True,
+    )
 
 
 def eval_sesame(spec: dict) -> None:
@@ -656,6 +725,7 @@ def eval_skab(spec: dict) -> None:
         labels = set(table.labels)
         if -1 not in labels or 0 not in labels:
             raise ProviderError(f"{path.name}: classes are {sorted(labels)}, expected -1 and 0")
+        assert_skab_time(table, spec["time_attribute"])
         print(f"eval skab: {path.name} {table.n_rows} rows", flush=True)
 
 

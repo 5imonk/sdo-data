@@ -116,7 +116,7 @@ def build_skab(spec: dict) -> None:
             size=int(entry["bytes"]),
             blob=entry["blob"],
         )
-        names, rows = smoke.parse_skab(src, spec)
+        names, rows, origin = smoke.parse_skab(src, spec)
         dest = output_path(expected_out)
         written = smoke.write_arff(
             dest,
@@ -132,6 +132,8 @@ def build_skab(spec: dict) -> None:
                 ("license", spec["license"]),
                 ("rows", str(len(rows))),
                 ("anomaly", "1 -> class -1, otherwise 0"),
+                ("time", "seconds since the first datetime of this file"),
+                ("time_origin", origin),
             ],
         )
         print(f"wrote {expected_out} ({written} rows)", flush=True)

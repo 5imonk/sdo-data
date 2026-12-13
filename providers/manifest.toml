@@ -79,6 +79,11 @@ positive_class = -1
 negative_class = 0
 smoke_path = "data/valve1/0.csv"
 # anomaly-free/anomaly-free.csv has no anomaly column and is not a cut.
+# datetime is not a sensor feature. parse_skab writes it as attribute `time`:
+# seconds since the first stamp of that file, so the first row is 0.
+time_column = "datetime"
+time_attribute = "time"
+time_format = "%Y-%m-%d %H:%M:%S"
 drop_columns = ["datetime", "anomaly", "changepoint"]
 header = [
   "datetime",

@@ -31,6 +31,14 @@ Python 3.11+ standard library only. Do not add a dependency. `ubuntu-latest` has
 
 The reader in `smoke.py` follows `sdo-eval` `src/arff.rs`: `@data`, comma-separated numbers, last column class, one feature column at least, same width on every row, at least 100 rows. Class rounding matches Rust `f64::round`.
 
+## Time
+
+When a source has a per-row clock, keep it. `sdostream` and `sdostream-clust` take timestamps as their own `f64` slice next to the points. Write that clock as attribute `time` (the name `timestamp` is the other one `load_initial_arff` already recognizes): whole seconds since the first stamp of **that file**, so the first row is `0`. Leave gaps as they are. Do not drop the column, and do not rename it into an ordinary feature.
+
+A running id is not a clock. A stamp that is not the stream order stays out of `time`; a derived hour or day can still be a feature. Record the decision in the manifest and in [DATASETS.md](DATASETS.md#clocks). SKAB already has `time`. Sesame has no clock. Munich keeps the hour and leaves `starttime` out.
+
+The eval binary still passes row numbers `1…n` into `learn` and `load_arff` still min-maxes a `time` column with the features. The column belongs in the cut anyway, so a reader that separates it can use the real clock.
+
 ## GitHub Actions
 
 [`.github/workflows/provider.yml`](.github/workflows/provider.yml) is the check for this repo: `python3 providers/smoke.py` on push and pull request. It does not upload raw data.
@@ -47,7 +55,7 @@ Read [DATASETS.md](DATASETS.md) first. A new source is a new provider, or a new 
 
 Then, in this repo only:
 
-1. Manifest entry: URL, license, checksum, task, row cap, id column if the source has one. Record why an id column is dropped.
+1. Manifest entry: URL, license, checksum, task, row cap, id column if the source has one. Record why an id column is dropped. If the source has a per-row clock, add `time` as above and say so in the manifest.
 2. A smoke check that reaches the source and writes `cache/smoke/`, plus an `--eval` check for the file the app will see.
 3. `fetch.py` builds that cut and calls `smoke.py --eval` for the provider.
 4. Update the README table in the same session.

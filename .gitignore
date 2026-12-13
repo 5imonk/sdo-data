@@ -1,0 +1,6 @@
+# Derived cuts and downloads. Never commit raw sources or ARFF slices.
+external/
+cache/
+
+__pycache__/
+*.py[cod]

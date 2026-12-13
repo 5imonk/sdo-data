@@ -1,0 +1,704 @@
+#!/usr/bin/env python3
+"""Smoke checks for the sdo-data providers.
+
+`python3 providers/smoke.py` reaches each source, writes a small ARFF under
+cache/smoke/, and reads it with the same rules as sdo-eval `load_arff`.
+`python3 providers/smoke.py --eval [provider]` checks the files in external/
+that the eval binary sees. Probes never land in external/.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover
+    sys.stderr.write("providers/smoke.py needs Python 3.11+ (tomllib)\n")
+    raise SystemExit(1)
+
+USER_AGENT = "sdo-data-provider"
+MIN_ROWS = 100
+PREFIX_READ = 64 * 1024
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST = Path(__file__).resolve().with_name("manifest.toml")
+
+
+class ProviderError(Exception):
+    pass
+
+
+def load_manifest() -> dict:
+    with MANIFEST.open("rb") as handle:
+        data = tomllib.load(handle)
+    providers = data.get("providers")
+    if not isinstance(providers, dict) or not providers:
+        raise ProviderError(f"{MANIFEST}: missing [providers.*] tables")
+    return data
+
+
+def provider_ids(manifest: dict) -> list[str]:
+    return list(manifest["providers"].keys())
+
+
+def provider_spec(manifest: dict, provider_id: str) -> dict:
+    try:
+        spec = manifest["providers"][provider_id]
+    except KeyError as exc:
+        known = ", ".join(provider_ids(manifest))
+        raise ProviderError(f"unknown provider {provider_id!r} (known: {known})") from exc
+    if "files" not in spec:
+        raise ProviderError(f"{provider_id}: manifest has no files")
+    return spec
+
+
+def ensure_inside(path: Path, root: Path) -> Path:
+    path = path.resolve()
+    root = root.resolve()
+    if path != root and root not in path.parents:
+        raise ProviderError(f"{path} is outside {root}")
+    return path
+
+
+def reset_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    for child in path.iterdir():
+        if child.is_file():
+            child.unlink()
+
+
+def md5_file(path: Path) -> str:
+    digest = hashlib.md5()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def git_blob_sha1(path: Path) -> str:
+    size = path.stat().st_size
+    digest = hashlib.sha1()
+    digest.update(f"blob {size}\0".encode())
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def file_matches(path: Path, *, size: int | None, md5: str | None, blob: str | None) -> bool:
+    if not path.is_file():
+        return False
+    if size is not None and path.stat().st_size != size:
+        return False
+    if md5 is not None and md5_file(path) != md5:
+        return False
+    if blob is not None and git_blob_sha1(path) != blob:
+        return False
+    return True
+
+
+def urlopen_retry(request: urllib.request.Request, timeout: int):
+    last: Exception | None = None
+    for attempt in range(3):
+        try:
+            return urllib.request.urlopen(request, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            last = exc
+            if exc.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                raise ProviderError(f"GET {request.full_url}: HTTP {exc.code}") from exc
+        except urllib.error.URLError as exc:
+            last = exc
+            if attempt == 2:
+                break
+        time.sleep(2 * (attempt + 1))
+    raise ProviderError(f"GET {request.full_url}: {last}")
+
+
+def download_file(
+    url: str,
+    dest: Path,
+    *,
+    size: int | None = None,
+    md5: str | None = None,
+    blob: str | None = None,
+) -> Path:
+    """Download `url` to `dest`. Reuse the file when the manifest checksum matches."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if file_matches(dest, size=size, md5=md5, blob=blob):
+        print(f"cache hit {dest.relative_to(ROOT)}", flush=True)
+        return dest
+    tmp = dest.with_name(dest.name + ".part")
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    written = 0
+    try:
+        with urlopen_retry(request, timeout=120) as response, tmp.open("wb") as handle:
+            while True:
+                chunk = response.read(1 << 20)
+                if not chunk:
+                    break
+                handle.write(chunk)
+                written += len(chunk)
+                if written // (20 << 20) != (written - len(chunk)) // (20 << 20):
+                    print(f"  {dest.name}: {written // (1 << 20)} MiB", flush=True)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    if size is not None and written != size:
+        tmp.unlink(missing_ok=True)
+        raise ProviderError(f"{url}: expected {size} bytes, got {written}")
+    tmp.replace(dest)
+    if md5 is not None and md5_file(dest) != md5:
+        dest.unlink(missing_ok=True)
+        raise ProviderError(f"{url}: md5 does not match the manifest")
+    if blob is not None and git_blob_sha1(dest) != blob:
+        dest.unlink(missing_ok=True)
+        raise ProviderError(f"{url}: git blob sha1 does not match the manifest")
+    print(f"downloaded {dest.relative_to(ROOT)} ({written} bytes)", flush=True)
+    return dest
+
+
+def read_prefix(url: str, limit: int) -> bytes:
+    """First `limit` bytes. Stop there even if the server ignores Range."""
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, "Range": f"bytes=0-{limit - 1}"},
+    )
+    chunks: list[bytes] = []
+    got = 0
+    with urlopen_retry(request, timeout=60) as response:
+        while got < limit:
+            block = response.read(min(65536, limit - got))
+            if not block:
+                break
+            chunks.append(block)
+            got += len(block)
+    if got == 0:
+        raise ProviderError(f"{url}: empty response")
+    return b"".join(chunks)
+
+
+def complete_text(blob: bytes) -> str:
+    try:
+        text = blob.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ProviderError(f"source is not UTF-8: {exc}") from exc
+    if text and not text.endswith("\n"):
+        text = text.rsplit("\n", 1)[0]
+    if not text.strip():
+        raise ProviderError("prefix has no complete line")
+    return text
+
+
+def rust_round(value: float) -> int:
+    """Match Rust `f64::round` (half away from zero), then cast to i64."""
+    if math.isnan(value) or math.isinf(value):
+        raise ProviderError(f"class is not finite: {value}")
+    if value >= 0:
+        return math.floor(value + 0.5)
+    return math.ceil(value - 0.5)
+
+
+def write_arff(path: Path, relation: str, attributes: list[str], rows, comments: list[tuple[str, str]]) -> int:
+    """Write a numeric ARFF. `rows` yields string columns, last one the class."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    count = 0
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            for key, value in comments:
+                handle.write(f"% {key}: {value}\n")
+            handle.write(f"@relation {relation}\n")
+            for name in attributes:
+                handle.write(f"@attribute {name} real\n")
+            handle.write("@attribute class real\n")
+            handle.write("@data\n")
+            width = len(attributes) + 1
+            for row in rows:
+                if len(row) != width:
+                    raise ProviderError(f"{path.name}: row {count + 1} has {len(row)} columns, expected {width}")
+                handle.write(",".join(row))
+                handle.write("\n")
+                count += 1
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    if count < MIN_ROWS:
+        tmp.unlink(missing_ok=True)
+        raise ProviderError(f"{path.name}: only {count} rows (need at least {MIN_ROWS})")
+    tmp.replace(path)
+    return count
+
+
+class ArffTable:
+    def __init__(self, path: Path, comments: dict[str, str], n_features: int, features: list[float], labels: list[int]):
+        self.path = path
+        self.comments = comments
+        self.n_features = n_features
+        self.features = features
+        self.labels = labels
+
+    @property
+    def n_rows(self) -> int:
+        return len(self.labels)
+
+
+def load_arff(path: Path) -> ArffTable:
+    """Numeric ARFF reader aligned with sdo-eval `src/arff.rs` `load_arff`."""
+    comments: dict[str, str] = {}
+    in_data = False
+    n_features: int | None = None
+    features: list[float] = []
+    labels: list[int] = []
+    with path.open(encoding="utf-8", newline="") as handle:
+        for line_no, line in enumerate(handle, start=1):
+            trimmed = line.strip()
+            if not trimmed or trimmed.startswith("%"):
+                if trimmed.startswith("%") and ": " in trimmed:
+                    key, value = trimmed[1:].strip().split(": ", 1)
+                    comments[key] = value
+                continue
+            if not in_data:
+                if trimmed.lower() == "@data":
+                    in_data = True
+                continue
+            cols: list[float] = []
+            for part in trimmed.split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                try:
+                    cols.append(float(part))
+                except ValueError as exc:
+                    raise ProviderError(f"{path}:{line_no}: not a number: {part}") from exc
+            if len(cols) < 2:
+                raise ProviderError(f"{path}:{line_no}: expected at least one feature and a class")
+            label = rust_round(cols.pop())
+            if n_features is None:
+                n_features = len(cols)
+            elif len(cols) != n_features:
+                raise ProviderError(f"{path}:{line_no}: expected {n_features} features, got {len(cols)}")
+            features.extend(cols)
+            labels.append(label)
+    if not in_data:
+        raise ProviderError(f"{path}: missing @data section")
+    if not labels:
+        raise ProviderError(f"{path}: no data rows")
+    if n_features is None or n_features < 1:
+        raise ProviderError(f"{path}: need at least one feature column")
+    if len(labels) < MIN_ROWS:
+        raise ProviderError(f"{path}: only {len(labels)} rows (need at least {MIN_ROWS})")
+    return ArffTable(path, comments, n_features, features, labels)
+
+
+def feature_column(table: ArffTable, index: int) -> list[float]:
+    width = table.n_features
+    return table.features[index::width]
+
+
+def assert_id_not_written(table: ArffTable) -> None:
+    """A kept running id would be feature 0 after a failed drop."""
+    take = min(32, table.n_rows)
+    column = feature_column(table, 0)
+    if all(abs(column[i] - i) < 1e-9 for i in range(take)):
+        raise ProviderError(f"{table.path}: id column was written (feature 0 is a running index)")
+
+
+def running_index(token: str, index: int) -> None:
+    if any(ch in token for ch in ".eE"):
+        raise ProviderError(
+            f"row {index}: column 0 is {token!r}, not an integer row id; refusing to drop it"
+        )
+    try:
+        value = int(token)
+    except ValueError as exc:
+        raise ProviderError(f"row {index}: column 0 is {token!r}, not a row id") from exc
+    if value != index:
+        raise ProviderError(
+            f"row {index}: column 0 is {value}, expected the running index {index}; refusing to drop it"
+        )
+
+
+def sesame_rows(lines, id_column: int, max_rows: int | None):
+    """Yield feature tokens plus class. Drop `id_column` only after it matches 0..n-1."""
+    expected: int | None = None
+    kept = 0
+    for raw in lines:
+        cols = raw.split()
+        if not cols:
+            continue
+        if expected is None:
+            expected = len(cols)
+        elif len(cols) != expected:
+            raise ProviderError(f"sesame row {kept}: expected {expected} fields, got {len(cols)}")
+        if id_column < 0 or id_column >= len(cols) - 1:
+            raise ProviderError(f"id column {id_column} is not a feature column")
+        if max_rows is not None and kept >= max_rows:
+            return
+        running_index(cols[id_column], kept)
+        body = [tok for i, tok in enumerate(cols) if i != id_column]
+        if len(body) < 2:
+            raise ProviderError(f"sesame row {kept}: nothing left after dropping the id")
+        kept += 1
+        yield body
+
+
+def source_exhausted_sesame(path: Path, id_column: int, max_rows: int) -> tuple[int, int, bool]:
+    """Return (field count including id, kept rows, source ended before the cap)."""
+    fields = 0
+    kept = 0
+    with path.open(encoding="utf-8", newline="") as handle:
+        for line in handle:
+            cols = line.split()
+            if not cols:
+                continue
+            if fields == 0:
+                fields = len(cols)
+            elif len(cols) != fields:
+                raise ProviderError(f"{path.name}: row {kept} has {len(cols)} fields, expected {fields}")
+            if kept >= max_rows:
+                return fields, kept, False
+            running_index(cols[id_column], kept)
+            kept += 1
+    if kept < MIN_ROWS:
+        raise ProviderError(f"{path.name}: source has only {kept} rows")
+    return fields, kept, True
+
+
+def open_sesame_body(path: Path, id_column: int, max_rows: int):
+    written = 0
+    with path.open(encoding="utf-8", newline="") as handle:
+        for line in handle:
+            if written >= max_rows:
+                break
+            cols = line.split()
+            if not cols:
+                continue
+            written += 1
+            yield [tok for i, tok in enumerate(cols) if i != id_column]
+
+
+def comment_int(table: ArffTable, key: str) -> int:
+    try:
+        return int(table.comments[key])
+    except (KeyError, ValueError) as exc:
+        raise ProviderError(f"{table.path}: missing numeric comment {key}") from exc
+
+
+def assert_sesame_eval(table: ArffTable, cap: int) -> None:
+    rows = comment_int(table, "rows")
+    row_cap = comment_int(table, "row_cap")
+    if row_cap != cap:
+        raise ProviderError(f"{table.path}: row_cap {row_cap} != manifest {cap}")
+    if table.n_rows != rows:
+        raise ProviderError(f"{table.path}: {table.n_rows} data rows, comment says {rows}")
+    exhausted = table.comments.get("source_exhausted")
+    if exhausted not in ("true", "false"):
+        raise ProviderError(f"{table.path}: source_exhausted comment missing")
+    if exhausted == "false" and rows != cap:
+        raise ProviderError(f"{table.path}: expected {cap} rows, found {rows}")
+    if exhausted == "true" and rows > cap:
+        raise ProviderError(f"{table.path}: {rows} rows exceed the cap {cap}")
+    if table.comments.get("id_column_dropped") != "0":
+        raise ProviderError(f"{table.path}: id column was not dropped")
+    assert_id_not_written(table)
+    if len(set(table.labels)) < 2:
+        raise ProviderError(f"{table.path}: expected at least two classes")
+
+
+def assert_bounds(table: ArffTable, spec: dict) -> None:
+    if table.n_features != 3:
+        raise ProviderError(f"{table.path}: expected 3 features, got {table.n_features}")
+    if any(label != spec["class_value"] for label in table.labels):
+        raise ProviderError(f"{table.path}: class is not {spec['class_value']} on every row")
+    lat = feature_column(table, 0)
+    lon = feature_column(table, 1)
+    hour = feature_column(table, 2)
+    if any(value < spec["lat_min"] or value > spec["lat_max"] for value in lat):
+        raise ProviderError(f"{table.path}: latitude outside {spec['lat_min']}..{spec['lat_max']}")
+    if any(value < spec["lon_min"] or value > spec["lon_max"] for value in lon):
+        raise ProviderError(f"{table.path}: longitude outside {spec['lon_min']}..{spec['lon_max']}")
+    if any(value < 0 or value > 23 or abs(value - round(value)) > 1e-9 for value in hour):
+        raise ProviderError(f"{table.path}: hour is not an integer in 0..23")
+
+
+def skab_url(spec: dict, path: str) -> str:
+    commit = spec["commit"]
+    return f"https://raw.githubusercontent.com/waico/SKAB/{commit}/{path}"
+
+
+def skab_output_name(source_path: str) -> str:
+    rel = Path(source_path)
+    parts = rel.parts[1:-1] + (rel.stem,)
+    return "external/skab/" + "_".join(parts) + ".arff"
+
+
+def raw_cache(provider_id: str, *parts: str) -> Path:
+    return ROOT / "cache" / "raw" / provider_id / Path(*parts)
+
+
+def probe_dir(provider_id: str) -> Path:
+    path = ensure_inside(ROOT / "cache" / "smoke" / provider_id, ROOT / "cache" / "smoke")
+    reset_dir(path)
+    return path
+
+
+def smoke_sesame(spec: dict) -> None:
+    folder = probe_dir("sesame")
+    limit = int(spec["smoke_bytes"])
+    id_column = int(spec["id_column"])
+    for entry in spec["files"]:
+        blob = read_prefix(entry["url"], limit)
+        if len(blob) > limit:
+            raise ProviderError(f"{entry['source']}: prefix reader kept more than {limit} bytes")
+        text = complete_text(blob)
+        rows = list(sesame_rows(text.splitlines(), id_column, None))
+        classes = {row[-1] for row in rows}
+        if len(classes) < 2:
+            raise ProviderError(f"{entry['source']}: prefix has classes {sorted(classes)}")
+        attributes = [f"f{i}" for i in range(len(rows[0]) - 1)]
+        dest = ensure_inside(folder / f"{entry['id']}.arff", folder)
+        write_arff(
+            dest,
+            entry["id"],
+            attributes,
+            rows,
+            [
+                ("provider", "sesame"),
+                ("kind", "smoke"),
+                ("source", entry["source"]),
+                ("id_column_dropped", str(id_column)),
+            ],
+        )
+        table = load_arff(dest)
+        assert_id_not_written(table)
+        print(f"smoke sesame: {entry['id']} {table.n_rows} rows, {len(set(table.labels))} classes", flush=True)
+
+
+def iter_munich_rows(path: Path, spec: dict, limit: int | None):
+    """startlat, startlon, local hour, class 0. File order is the stream."""
+    import csv
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo(spec["hour_timezone"])
+    class_value = str(int(spec["class_value"]))
+    produced = 0
+    with path.open(newline="") as handle:
+        reader = csv.DictReader(handle)
+        fields = set(reader.fieldnames or [])
+        if not {"startlat", "startlon", "starttime"} <= fields:
+            raise ProviderError(f"{path.name}: missing startlat/startlon/starttime")
+        for record in reader:
+            if limit is not None and produced >= limit:
+                break
+            try:
+                stamp = int(record["starttime"])
+                lat = float(record["startlat"])
+                lon = float(record["startlon"])
+            except (TypeError, ValueError) as exc:
+                raise ProviderError(f"{path.name}: bad row {produced + 1}") from exc
+            if lat < spec["lat_min"] or lat > spec["lat_max"] or lon < spec["lon_min"] or lon > spec["lon_max"]:
+                raise ProviderError(f"{path.name}: row {produced + 1} is outside the Munich box")
+            hour = datetime.fromtimestamp(stamp, zone).hour
+            produced += 1
+            yield [record["startlat"].strip(), record["startlon"].strip(), str(hour), class_value]
+
+
+def smoke_munich(spec: dict) -> None:
+    folder = probe_dir("munich")
+    entry = spec["files"][0]
+    if len(spec["files"]) != 1:
+        raise ProviderError("munich manifest must list exactly one file")
+    src = download_file(
+        entry["url"],
+        raw_cache("munich", entry["source"]),
+        size=int(entry["bytes"]),
+        md5=entry["md5"],
+    )
+    limit = int(spec["smoke_rows"])
+    rows = list(iter_munich_rows(src, spec, limit))
+    dest = ensure_inside(folder / f"{entry['id']}.arff", folder)
+    write_arff(
+        dest,
+        entry["id"],
+        ["startlat", "startlon", "hour"],
+        rows,
+        [
+            ("provider", "munich"),
+            ("kind", "smoke"),
+            ("source", entry["source"]),
+            ("rows", str(len(rows))),
+        ],
+    )
+    table = load_arff(dest)
+    assert_bounds(table, spec)
+    if table.n_rows != limit:
+        raise ProviderError(f"munich probe has {table.n_rows} rows, expected {limit}")
+    print(f"smoke munich: {table.n_rows} rows, class 0, lat/lon inside the city box", flush=True)
+
+
+def parse_skab(path: Path, spec: dict) -> tuple[list[str], list[list[str]]]:
+    import csv
+
+    drop = set(spec["drop_columns"])
+    anomaly = spec["anomaly_column"]
+    positive = float(spec["positive_value"])
+    with path.open(newline="") as handle:
+        reader = csv.reader(handle, delimiter=";")
+        try:
+            header = next(reader)
+        except StopIteration as exc:
+            raise ProviderError(f"{path}: empty csv") from exc
+        expected = spec.get("header")
+        if expected is not None and header != list(expected):
+            raise ProviderError(f"{path}: header {header} != manifest")
+        if anomaly not in header:
+            raise ProviderError(f"{path}: no {anomaly} column")
+        anomaly_at = header.index(anomaly)
+        keep = [i for i, name in enumerate(header) if name not in drop and i != anomaly_at]
+        if not keep:
+            raise ProviderError(f"{path}: no feature columns")
+        names = [arff_name(header[i]) for i in keep]
+        rows: list[list[str]] = []
+        for record in reader:
+            if not record or all(not cell.strip() for cell in record):
+                continue
+            if len(record) != len(header):
+                raise ProviderError(f"{path}: ragged row {len(rows) + 1}")
+            label = spec["positive_class"] if float(record[anomaly_at]) == positive else spec["negative_class"]
+            rows.append([record[i].strip() for i in keep] + [str(int(label))])
+    return names, rows
+
+
+def arff_name(source: str) -> str:
+    chars = []
+    for char in source.strip():
+        chars.append(char if char.isalnum() or char == "_" else "_")
+    name = "".join(chars)
+    while "__" in name:
+        name = name.replace("__", "_")
+    name = name.strip("_")
+    if not name:
+        raise ProviderError(f"cannot turn {source!r} into an ARFF attribute name")
+    return name
+
+
+def smoke_skab(spec: dict) -> None:
+    folder = probe_dir("skab")
+    source = spec["smoke_path"]
+    entry = next((item for item in spec["files"] if item["path"] == source), None)
+    if entry is None:
+        raise ProviderError(f"skab smoke_path {source} is not in the manifest")
+    src = download_file(
+        skab_url(spec, source),
+        raw_cache("skab", source),
+        size=int(entry["bytes"]),
+        blob=entry["blob"],
+    )
+    names, rows = parse_skab(src, spec)
+    dest = ensure_inside(folder / Path(skab_output_name(source)).name, folder)
+    write_arff(
+        dest,
+        dest.stem,
+        names,
+        rows,
+        [("provider", "skab"), ("kind", "smoke"), ("source", source)],
+    )
+    table = load_arff(dest)
+    labels = set(table.labels)
+    if -1 not in labels or 0 not in labels:
+        raise ProviderError(f"{dest.name}: classes are {sorted(labels)}, expected -1 and 0")
+    print(f"smoke skab: {Path(source).name} {table.n_rows} rows, classes {sorted(labels)}", flush=True)
+
+
+def eval_sesame(spec: dict) -> None:
+    cap = int(spec["max_rows"])
+    for entry in spec["files"]:
+        path = ensure_inside(ROOT / entry["output"], ROOT / "external")
+        if not path.is_file():
+            raise ProviderError(f"missing {entry['output']} (run providers/fetch.py sesame)")
+        table = load_arff(path)
+        assert_sesame_eval(table, cap)
+        print(f"eval sesame: {path.name} {table.n_rows} rows, {table.n_features} features", flush=True)
+
+
+def eval_munich(spec: dict) -> None:
+    entry = spec["files"][0]
+    path = ensure_inside(ROOT / entry["output"], ROOT / "external")
+    if not path.is_file():
+        raise ProviderError(f"missing {entry['output']} (run providers/fetch.py munich)")
+    table = load_arff(path)
+    expected = int(entry["rows"])
+    if table.n_rows != expected or comment_int(table, "rows") != expected:
+        raise ProviderError(f"{path.name}: expected {expected} sample rows, found {table.n_rows}")
+    assert_bounds(table, spec)
+    print(f"eval munich: {path.name} {table.n_rows} rows", flush=True)
+
+
+def eval_skab(spec: dict) -> None:
+    folder = ensure_inside(ROOT / "external" / "skab", ROOT / "external")
+    expected = {ensure_inside(ROOT / skab_output_name(item["path"]), ROOT / "external") for item in spec["files"]}
+    if not folder.is_dir():
+        raise ProviderError("missing external/skab (run providers/fetch.py skab)")
+    found = {path.resolve() for path in folder.glob("*.arff")}
+    if found != expected:
+        missing = sorted(str(path.relative_to(ROOT)) for path in expected - found)
+        extra = sorted(str(path.relative_to(ROOT)) for path in found - expected)
+        raise ProviderError(f"skab files mismatch, missing={missing}, extra={extra}")
+    for path in sorted(expected):
+        table = load_arff(path)
+        labels = set(table.labels)
+        if -1 not in labels or 0 not in labels:
+            raise ProviderError(f"{path.name}: classes are {sorted(labels)}, expected -1 and 0")
+        print(f"eval skab: {path.name} {table.n_rows} rows", flush=True)
+
+
+SMOKE = {"sesame": smoke_sesame, "munich": smoke_munich, "skab": smoke_skab}
+EVAL = {"sesame": eval_sesame, "munich": eval_munich, "skab": eval_skab}
+
+
+def run_ids(manifest: dict, ids: list[str], evaluators: dict) -> None:
+    failures: list[str] = []
+    for provider_id in ids:
+        spec = provider_spec(manifest, provider_id)
+        try:
+            check = evaluators[provider_id]
+        except KeyError:
+            failures.append(f"{provider_id}: no check implemented")
+            continue
+        try:
+            check(spec)
+        except ProviderError as exc:
+            failures.append(f"{provider_id}: {exc}")
+    if failures:
+        for line in failures:
+            print(line, file=sys.stderr)
+        raise SystemExit(1)
+
+
+def main(argv: list[str]) -> None:
+    args = argv[1:]
+    evaluate = False
+    if args and args[0] == "--eval":
+        evaluate = True
+        args = args[1:]
+    manifest = load_manifest()
+    ids = args or provider_ids(manifest)
+    unknown = [item for item in ids if item not in manifest["providers"]]
+    if unknown:
+        raise ProviderError(f"unknown provider {unknown[0]!r}")
+    run_ids(manifest, ids, EVAL if evaluate else SMOKE)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv)
+    except ProviderError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1) from exc

@@ -1,0 +1,47 @@
+name: provider
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      fetch:
+        description: Fetch external cuts
+        required: false
+        default: false
+        type: boolean
+      provider:
+        description: Provider id (empty fetches all)
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  provider:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Smoke-test providers
+        run: python3 providers/smoke.py
+
+      - name: Build external ARFF cuts
+        if: github.event_name == 'workflow_dispatch' && inputs.fetch
+        env:
+          PROVIDER: ${{ inputs.provider }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PROVIDER" ]; then
+            python3 providers/fetch.py "$PROVIDER"
+          else
+            python3 providers/fetch.py
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.fetch
+        with:
+          name: external-arff
+          path: external
+          if-no-files-found: error

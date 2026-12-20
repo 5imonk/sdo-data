@@ -145,7 +145,133 @@ def build_skab(spec: dict) -> None:
         print(f"wrote {expected_out} ({written} rows)", flush=True)
 
 
-BUILDERS = {"sesame": build_sesame, "munich": build_munich, "skab": build_skab}
+def build_rialto(spec: dict) -> None:
+    data_entry, labels_entry = smoke.rialto_parts(spec)
+    data_src = smoke.download_listed("rialto", data_entry)
+    labels_src = smoke.download_listed("rialto", labels_entry)
+    expected = int(spec["rows"])
+    dest = output_path(data_entry["output"])
+    written = smoke.write_arff(
+        dest,
+        data_entry["id"],
+        [f"f{i}" for i in range(int(spec["features"]))],
+        smoke.iter_rialto_rows(data_src, labels_src, int(spec["features"]), None),
+        [
+            ("provider", "rialto"),
+            ("task", spec["task"]),
+            ("source", data_entry["source"]),
+            ("labels", labels_entry["source"]),
+            ("record", spec["record"]),
+            ("commit", spec["commit"]),
+            ("license", spec["license"]),
+            ("citation", spec["citation"]),
+            ("rows", str(expected)),
+            ("source_exhausted", "true"),
+        ],
+    )
+    if written != expected:
+        dest.unlink(missing_ok=True)
+        raise smoke.ProviderError(f"rialto: wrote {written} rows, manifest expects {expected}")
+    print(f"wrote {data_entry['output']} ({written} rows)", flush=True)
+
+
+def build_powersupply(spec: dict) -> None:
+    if len(spec["files"]) != 1:
+        raise smoke.ProviderError("powersupply manifest must list exactly one file")
+    entry = spec["files"][0]
+    src = smoke.download_listed("powersupply", entry)
+    expected = int(spec["rows"])
+    dest = output_path(entry["output"])
+    written = smoke.write_arff(
+        dest,
+        entry["id"],
+        [f"f{i}" for i in range(int(spec["features"]))],
+        smoke.iter_powersupply_rows(src, int(spec["features"]), None),
+        [
+            ("provider", "powersupply"),
+            ("task", spec["task"]),
+            ("source", entry["source"]),
+            ("record", spec["record"]),
+            ("license", spec["license"]),
+            ("origin", spec["origin"]),
+            ("rows", str(expected)),
+            ("source_exhausted", "true"),
+        ],
+    )
+    if written != expected:
+        dest.unlink(missing_ok=True)
+        raise smoke.ProviderError(f"powersupply: wrote {written} rows, manifest expects {expected}")
+    print(f"wrote {entry['output']} ({written} rows)", flush=True)
+
+
+def build_gecco(spec: dict) -> None:
+    if len(spec["files"]) != 1:
+        raise smoke.ProviderError("gecco manifest must list exactly one file")
+    if int(spec["id_column"]) != 0:
+        raise smoke.ProviderError("gecco id column in the manifest is not 0; re-check the source before changing it")
+    entry = spec["files"][0]
+    src = smoke.download_listed("gecco", entry)
+    names, rows, origin = smoke.parse_gecco(src, spec)
+    expected = int(spec["rows"])
+    dest = output_path(entry["output"])
+    written = smoke.write_arff(
+        dest,
+        entry["id"],
+        names,
+        rows,
+        [
+            ("provider", "gecco"),
+            ("task", spec["task"]),
+            ("source", entry["source"]),
+            ("record", spec["record"]),
+            ("license", spec["license"]),
+            ("rows", str(expected)),
+            ("source_exhausted", "true"),
+            ("id_column_dropped", "0"),
+            (
+                "id_check",
+                "column 0 matched the running index 1..n on every source row and was dropped",
+            ),
+            ("missing_sensor_rows_dropped", str(spec["dropped_missing"])),
+            ("anomaly", "EVENT TRUE -> class -1, otherwise 0"),
+            ("time", "seconds since the first kept Time of this file"),
+            ("time_origin", origin),
+        ],
+    )
+    if written != expected:
+        dest.unlink(missing_ok=True)
+        raise smoke.ProviderError(f"gecco: wrote {written} rows, manifest expects {expected}")
+    print(f"wrote {entry['output']} ({written} rows)", flush=True)
+
+
+def build_smd(spec: dict) -> None:
+    folder = smoke.ensure_inside(ROOT / "external" / "smd", ROOT / "external")
+    folder.mkdir(parents=True, exist_ok=True)
+    expected = {
+        smoke.smd_parts(spec, machine_id)["train"]["output"]
+        for machine_id in smoke.smd_machine_ids(spec)
+    }
+    for existing in folder.glob("*.arff"):
+        rel = existing.relative_to(ROOT)
+        if str(rel) not in expected:
+            existing.unlink()
+            print(f"removed stale {rel}", flush=True)
+    for machine_id in smoke.smd_machine_ids(spec):
+        parts = smoke.smd_parts(spec, machine_id)
+        dest = output_path(parts["train"]["output"])
+        written = smoke.write_smd_cut(dest, spec, machine_id, "cut")
+        print(f"wrote {parts['train']['output']} ({written} rows)", flush=True)
+
+
+BUILDERS = {
+    "sesame": build_sesame,
+    "munich": build_munich,
+    "skab": build_skab,
+    "rialto": build_rialto,
+    "powersupply": build_powersupply,
+    "gecco": build_gecco,
+    "smd": build_smd,
+}
 
 
 def eval_provider(provider_id: str) -> None:

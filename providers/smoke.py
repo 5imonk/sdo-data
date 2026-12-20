@@ -75,12 +75,35 @@ def validate_manifest(data: dict) -> None:
                 )
             if (
                 "size" not in entry
+                and "bytes" not in entry
                 and "md5" not in entry
                 and "blob" not in entry
             ):
                 raise ProviderError(
-                    f"{provider_id}: file entry needs at least one checksum (size/md5/blob)"
+                    f"{provider_id}: file entry needs at least one checksum (size/bytes/md5/blob)"
                 )
+        if provider_id == "rialto":
+            roles = {entry.get("role") for entry in files}
+            if roles != {"data", "labels"}:
+                raise ProviderError("rialto: files must list role data and role labels")
+        if provider_id == "smd":
+            roles_by_id: dict[str, set[str]] = {}
+            for entry in files:
+                machine_id = entry.get("id")
+                role = entry.get("role")
+                if not machine_id or role not in {"train", "test", "test_label"}:
+                    raise ProviderError("smd: each file needs id and role train/test/test_label")
+                roles_by_id.setdefault(machine_id, set()).add(role)
+            if not roles_by_id:
+                raise ProviderError("smd: no machines in the manifest")
+            for machine_id, roles in roles_by_id.items():
+                if roles != {"train", "test", "test_label"}:
+                    raise ProviderError(f"smd {machine_id}: need train, test and test_label")
+        if provider_id == "gecco":
+            if spec.get("id_column") != 0:
+                raise ProviderError("gecco: id_column must be 0")
+            if spec.get("time_attribute") != "time":
+                raise ProviderError("gecco: time_attribute must be time")
 
 
 def provider_ids(manifest: dict) -> list[str]:
@@ -724,7 +747,7 @@ def attribute_names(path: Path) -> list[str]:
     return names
 
 
-def assert_skab_time(table: ArffTable, attribute: str) -> None:
+def assert_time_attribute(table: ArffTable, attribute: str, *, monotonic: bool) -> None:
     names = attribute_names(table.path)
     if len(names) < 2 or names[-1] != "class" or names[-2] != attribute:
         raise ProviderError(f"{table.path}: expected attribute {attribute} immediately before class")
@@ -735,10 +758,14 @@ def assert_skab_time(table: ArffTable, attribute: str) -> None:
         raise ProviderError(f"{table.path}: time does not start at 0")
     if any(abs(value - round(value)) > 1e-9 for value in column):
         raise ProviderError(f"{table.path}: time is not a whole number of seconds")
-    if any(column[i] < column[i - 1] for i in range(1, len(column))):
+    if monotonic and any(column[i] < column[i - 1] for i in range(1, len(column))):
         raise ProviderError(f"{table.path}: time goes backwards")
     if column[-1] <= 0:
         raise ProviderError(f"{table.path}: time does not advance")
+
+
+def assert_skab_time(table: ArffTable, attribute: str) -> None:
+    assert_time_attribute(table, attribute, monotonic=True)
 
 
 def smoke_skab(spec: dict) -> None:
@@ -822,8 +849,503 @@ def eval_skab(spec: dict) -> None:
         print(f"eval skab: {path.name} {table.n_rows} rows", flush=True)
 
 
-SMOKE = {"sesame": smoke_sesame, "munich": smoke_munich, "skab": smoke_skab}
-EVAL = {"sesame": eval_sesame, "munich": eval_munich, "skab": eval_skab}
+def download_listed(provider_id: str, entry: dict, url: str | None = None) -> Path:
+    source = entry.get("source") or entry["path"]
+    return download_file(
+        url or entry["url"],
+        raw_cache(provider_id, source),
+        size=int(entry["bytes"]),
+        md5=entry.get("md5"),
+        blob=entry.get("blob"),
+    )
+
+
+def rialto_parts(spec: dict) -> tuple[dict, dict]:
+    data = next((entry for entry in spec["files"] if entry.get("role") == "data"), None)
+    labels = next((entry for entry in spec["files"] if entry.get("role") == "labels"), None)
+    if data is None or labels is None:
+        raise ProviderError("rialto manifest must list role data and role labels")
+    return data, labels
+
+
+def iter_rialto_rows(data_path: Path, labels_path: Path, features: int, limit: int | None):
+    """Space-separated features plus the matching label line. No id, no clock."""
+    produced = 0
+    with data_path.open(encoding="utf-8") as data, labels_path.open(encoding="utf-8") as labels:
+        while True:
+            if limit is not None and produced >= limit:
+                return
+            data_line = data.readline()
+            label_line = labels.readline()
+            if not data_line and not label_line:
+                return
+            if not data_line or not label_line:
+                raise ProviderError("rialto data and labels have different lengths")
+            cols = data_line.split()
+            label = label_line.strip()
+            if not cols and not label:
+                continue
+            if len(cols) != features:
+                raise ProviderError(
+                    f"{data_path.name}: row {produced + 1} has {len(cols)} fields, expected {features}"
+                )
+            if not label:
+                raise ProviderError(f"{labels_path.name}: empty label on row {produced + 1}")
+            try:
+                for token in cols:
+                    float(token)
+                class_value = int(label)
+            except ValueError as exc:
+                raise ProviderError(f"rialto row {produced + 1} is not numeric") from exc
+            produced += 1
+            yield cols + [str(class_value)]
+
+
+def smoke_rialto(spec: dict) -> None:
+    folder = probe_dir("rialto")
+    data_entry, labels_entry = rialto_parts(spec)
+    data_src = download_listed("rialto", data_entry)
+    labels_src = download_listed("rialto", labels_entry)
+    limit = int(spec["smoke_rows"])
+    rows = list(iter_rialto_rows(data_src, labels_src, int(spec["features"]), limit))
+    dest = ensure_inside(folder / "rialto.arff", folder)
+    write_arff(
+        dest,
+        "rialto",
+        [f"f{i}" for i in range(int(spec["features"]))],
+        rows,
+        [
+            ("provider", "rialto"),
+            ("kind", "smoke"),
+            ("source", data_entry["source"]),
+            ("rows", str(len(rows))),
+        ],
+    )
+    table = load_arff(dest)
+    if table.n_features != int(spec["features"]):
+        raise ProviderError(f"rialto probe has {table.n_features} features, expected {spec['features']}")
+    if table.n_rows != limit:
+        raise ProviderError(f"rialto probe has {table.n_rows} rows, expected {limit}")
+    if len(set(table.labels)) < 2:
+        raise ProviderError(f"rialto probe has classes {sorted(set(table.labels))}")
+    print(f"smoke rialto: {table.n_rows} rows, {len(set(table.labels))} classes", flush=True)
+
+
+def eval_rialto(spec: dict) -> None:
+    data_entry, _labels_entry = rialto_parts(spec)
+    path = ensure_inside(ROOT / data_entry["output"], ROOT / "external")
+    if not path.is_file():
+        raise ProviderError(f"missing {data_entry['output']} (run providers/fetch.py rialto)")
+    table = load_arff(path)
+    expected = int(spec["rows"])
+    if table.n_rows != expected or comment_int(table, "rows") != expected:
+        raise ProviderError(f"{path.name}: expected {expected} rows, found {table.n_rows}")
+    if table.n_features != int(spec["features"]):
+        raise ProviderError(f"{path.name}: expected {spec['features']} features, got {table.n_features}")
+    if len(set(table.labels)) < 2:
+        raise ProviderError(f"{path.name}: expected at least two classes")
+    print(f"eval rialto: {path.name} {table.n_rows} rows, {table.n_features} features", flush=True)
+
+
+def iter_powersupply_rows(path: Path, features: int, limit: int | None):
+    """Source ARFF starts at @data. Two features, class 0-23."""
+    produced = 0
+    in_data = False
+    with path.open(encoding="utf-8", newline="") as handle:
+        for line_no, line in enumerate(handle, start=1):
+            stripped = line.strip()
+            if not in_data:
+                if stripped.lower() == "@data":
+                    in_data = True
+                continue
+            if not stripped:
+                continue
+            if limit is not None and produced >= limit:
+                return
+            cols = [part.strip() for part in stripped.split(",")]
+            if cols and cols[-1] == "":
+                cols = cols[:-1]
+            if len(cols) != features + 1:
+                raise ProviderError(
+                    f"{path.name}:{line_no}: expected {features + 1} columns, got {len(cols)}"
+                )
+            try:
+                for token in cols:
+                    float(token)
+            except ValueError as exc:
+                raise ProviderError(f"{path.name}:{line_no}: not a number") from exc
+            produced += 1
+            yield cols
+    if not in_data:
+        raise ProviderError(f"{path.name}: missing @data section")
+
+
+def smoke_powersupply(spec: dict) -> None:
+    folder = probe_dir("powersupply")
+    if len(spec["files"]) != 1:
+        raise ProviderError("powersupply manifest must list exactly one file")
+    entry = spec["files"][0]
+    src = download_listed("powersupply", entry)
+    limit = int(spec["smoke_rows"])
+    rows = list(iter_powersupply_rows(src, int(spec["features"]), limit))
+    dest = ensure_inside(folder / "powersupply.arff", folder)
+    write_arff(
+        dest,
+        "powersupply",
+        [f"f{i}" for i in range(int(spec["features"]))],
+        rows,
+        [
+            ("provider", "powersupply"),
+            ("kind", "smoke"),
+            ("source", entry["source"]),
+            ("rows", str(len(rows))),
+        ],
+    )
+    table = load_arff(dest)
+    if table.n_features != int(spec["features"]):
+        raise ProviderError(
+            f"powersupply probe has {table.n_features} features, expected {spec['features']}"
+        )
+    if table.n_rows != limit:
+        raise ProviderError(f"powersupply probe has {table.n_rows} rows, expected {limit}")
+    if len(set(table.labels)) < 2:
+        raise ProviderError(f"powersupply probe has classes {sorted(set(table.labels))}")
+    print(f"smoke powersupply: {table.n_rows} rows, {len(set(table.labels))} classes", flush=True)
+
+
+def eval_powersupply(spec: dict) -> None:
+    entry = spec["files"][0]
+    path = ensure_inside(ROOT / entry["output"], ROOT / "external")
+    if not path.is_file():
+        raise ProviderError(f"missing {entry['output']} (run providers/fetch.py powersupply)")
+    table = load_arff(path)
+    expected = int(spec["rows"])
+    if table.n_rows != expected or comment_int(table, "rows") != expected:
+        raise ProviderError(f"{path.name}: expected {expected} rows, found {table.n_rows}")
+    if table.n_features != int(spec["features"]):
+        raise ProviderError(f"{path.name}: expected {spec['features']} features, got {table.n_features}")
+    if len(set(table.labels)) < 2:
+        raise ProviderError(f"{path.name}: expected at least two classes")
+    print(f"eval powersupply: {path.name} {table.n_rows} rows, {table.n_features} features", flush=True)
+
+
+def missing_sensor(token: str) -> bool:
+    return token.strip() in {"", "NA", "NaN", "nan", "?"}
+
+
+def parse_gecco(path: Path, spec: dict) -> tuple[list[str], list[list[str]], str]:
+    """Drop the running id and NA rows. Keep `time` as seconds from the first kept stamp."""
+    import csv
+    from datetime import datetime
+
+    sensors = list(spec["sensor_columns"])
+    time_column = spec["time_column"]
+    time_attribute = spec["time_attribute"]
+    time_format = spec["time_format"]
+    event_column = spec["event_column"]
+    positive = spec["positive_value"]
+    id_origin = int(spec["id_origin"])
+    with path.open(newline="") as handle:
+        reader = csv.reader(handle)
+        try:
+            header = next(reader)
+        except StopIteration as exc:
+            raise ProviderError(f"{path}: empty csv") from exc
+        expected = spec.get("header")
+        if expected is not None and header != list(expected):
+            raise ProviderError(f"{path}: header {header} != manifest")
+        if time_column not in header or event_column not in header:
+            raise ProviderError(f"{path}: missing {time_column} or {event_column}")
+        for name in sensors:
+            if name not in header:
+                raise ProviderError(f"{path}: missing sensor {name}")
+        time_at = header.index(time_column)
+        event_at = header.index(event_column)
+        sensor_at = [header.index(name) for name in sensors]
+        kept: list[tuple[list[str], datetime, str]] = []
+        source_rows = 0
+        dropped = 0
+        for record in reader:
+            if not record or all(not cell.strip() for cell in record):
+                continue
+            source_rows += 1
+            if len(record) != len(header):
+                raise ProviderError(f"{path}: ragged row {source_rows}")
+            running_index(record[0].strip(), source_rows - 1 + id_origin)
+            try:
+                stamp = datetime.strptime(record[time_at].strip(), time_format)
+            except ValueError as exc:
+                raise ProviderError(f"{path}: row {source_rows} Time {record[time_at]!r}") from exc
+            if any(missing_sensor(record[i]) for i in sensor_at):
+                dropped += 1
+                continue
+            event = record[event_at].strip()
+            if event not in {positive, "FALSE", "TRUE", "0", "1"}:
+                raise ProviderError(f"{path}: row {source_rows} EVENT {event!r}")
+            kept.append(([record[i].strip() for i in sensor_at], stamp, event))
+    if not kept:
+        raise ProviderError(f"{path}: no data rows after dropping missing sensors")
+    expected_source = spec.get("source_rows")
+    if expected_source is not None and source_rows != int(expected_source):
+        raise ProviderError(f"{path}: {source_rows} source rows, manifest expects {expected_source}")
+    expected_dropped = spec.get("dropped_missing")
+    if expected_dropped is not None and dropped != int(expected_dropped):
+        raise ProviderError(f"{path}: dropped {dropped} NA rows, manifest expects {expected_dropped}")
+    origin = kept[0][1]
+    names = [arff_name(name) for name in sensors] + [time_attribute]
+    rows: list[list[str]] = []
+    for index, (values, stamp, event) in enumerate(kept, start=1):
+        delta = (stamp - origin).total_seconds()
+        if abs(delta - round(delta)) > 1e-6:
+            raise ProviderError(f"{path}: kept row {index} is not a whole number of seconds from t0")
+        seconds = int(round(delta))
+        label = spec["positive_class"] if event == positive else spec["negative_class"]
+        rows.append(values + [str(seconds), str(int(label))])
+    return names, rows, origin.strftime(time_format)
+
+
+def smoke_gecco(spec: dict) -> None:
+    folder = probe_dir("gecco")
+    if len(spec["files"]) != 1:
+        raise ProviderError("gecco manifest must list exactly one file")
+    entry = spec["files"][0]
+    src = download_listed("gecco", entry)
+    names, rows, origin = parse_gecco(src, spec)
+    dest = ensure_inside(folder / "gecco2018.arff", folder)
+    write_arff(
+        dest,
+        dest.stem,
+        names,
+        rows,
+        [
+            ("provider", "gecco"),
+            ("kind", "smoke"),
+            ("source", entry["source"]),
+            ("time", "seconds since the first kept Time of this file"),
+            ("time_origin", origin),
+            ("id_column_dropped", "0"),
+        ],
+    )
+    table = load_arff(dest)
+    labels = set(table.labels)
+    if -1 not in labels or 0 not in labels:
+        raise ProviderError(f"{dest.name}: classes are {sorted(labels)}, expected -1 and 0")
+    assert_time_attribute(table, spec["time_attribute"], monotonic=False)
+    assert_id_not_written(table)
+    print(
+        f"smoke gecco: {table.n_rows} rows, classes {sorted(labels)}, time 0..{int(feature_column(table, table.n_features - 1)[-1])}",
+        flush=True,
+    )
+
+
+def eval_gecco(spec: dict) -> None:
+    entry = spec["files"][0]
+    path = ensure_inside(ROOT / entry["output"], ROOT / "external")
+    if not path.is_file():
+        raise ProviderError(f"missing {entry['output']} (run providers/fetch.py gecco)")
+    table = load_arff(path)
+    expected = int(spec["rows"])
+    if table.n_rows != expected or comment_int(table, "rows") != expected:
+        raise ProviderError(f"{path.name}: expected {expected} rows, found {table.n_rows}")
+    if table.n_features != int(spec["features"]) + 1:
+        raise ProviderError(
+            f"{path.name}: expected {int(spec['features']) + 1} features including time, got {table.n_features}"
+        )
+    labels = set(table.labels)
+    if -1 not in labels or 0 not in labels:
+        raise ProviderError(f"{path.name}: classes are {sorted(labels)}, expected -1 and 0")
+    if table.comments.get("id_column_dropped") != "0":
+        raise ProviderError(f"{path.name}: id column was not dropped")
+    assert_id_not_written(table)
+    assert_time_attribute(table, spec["time_attribute"], monotonic=False)
+    print(f"eval gecco: {path.name} {table.n_rows} rows", flush=True)
+
+
+def smd_url(spec: dict, path: str) -> str:
+    commit = spec["commit"]
+    return f"https://raw.githubusercontent.com/NetManAIOps/OmniAnomaly/{commit}/{path}"
+
+
+def smd_machine_ids(spec: dict) -> list[str]:
+    ids: list[str] = []
+    for entry in spec["files"]:
+        if entry["id"] not in ids:
+            ids.append(entry["id"])
+    return ids
+
+
+def smd_parts(spec: dict, machine_id: str) -> dict[str, dict]:
+    parts = {entry["role"]: entry for entry in spec["files"] if entry["id"] == machine_id}
+    for role in ("train", "test", "test_label"):
+        if role not in parts:
+            raise ProviderError(f"smd {machine_id}: missing {role}")
+    return parts
+
+
+def read_smd_matrix(path: Path, features: int) -> list[list[str]]:
+    rows: list[list[str]] = []
+    with path.open(encoding="utf-8") as handle:
+        for line_no, line in enumerate(handle, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            cols = [part.strip() for part in stripped.split(",")]
+            if len(cols) != features:
+                raise ProviderError(
+                    f"{path.name}:{line_no}: expected {features} features, got {len(cols)}"
+                )
+            try:
+                for token in cols:
+                    float(token)
+            except ValueError as exc:
+                raise ProviderError(f"{path.name}:{line_no}: not a number") from exc
+            rows.append(cols)
+    if not rows:
+        raise ProviderError(f"{path.name}: no data rows")
+    return rows
+
+
+def read_smd_labels(path: Path) -> list[int]:
+    labels: list[int] = []
+    with path.open(encoding="utf-8") as handle:
+        for line_no, line in enumerate(handle, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                value = int(stripped)
+            except ValueError as exc:
+                raise ProviderError(f"{path.name}:{line_no}: label {stripped!r} is not an integer") from exc
+            if value not in (0, 1):
+                raise ProviderError(f"{path.name}:{line_no}: label {value} is not 0 or 1")
+            labels.append(value)
+    if not labels:
+        raise ProviderError(f"{path.name}: no labels")
+    return labels
+
+
+def iter_smd_rows(train_path: Path, test_path: Path, label_path: Path, spec: dict):
+    """Train rows are class 0. Test rows use test_label: 1 becomes -1, otherwise 0."""
+    features = int(spec["features"])
+    train = read_smd_matrix(train_path, features)
+    test = read_smd_matrix(test_path, features)
+    labels = read_smd_labels(label_path)
+    if len(test) != len(labels):
+        raise ProviderError(
+            f"{test_path.name}: {len(test)} test rows, {label_path.name} has {len(labels)} labels"
+        )
+    negative = str(int(spec["negative_class"]))
+    positive = str(int(spec["positive_class"]))
+    positive_value = int(spec["positive_value"])
+    for row in train:
+        yield row + [negative]
+    for row, value in zip(test, labels):
+        yield row + [positive if value == positive_value else negative]
+
+
+def download_smd_machine(spec: dict, machine_id: str) -> tuple[Path, Path, Path, dict]:
+    parts = smd_parts(spec, machine_id)
+    paths = []
+    for role in ("train", "test", "test_label"):
+        entry = parts[role]
+        paths.append(download_listed("smd", entry, smd_url(spec, entry["path"])))
+    return paths[0], paths[1], paths[2], parts
+
+
+def write_smd_cut(dest: Path, spec: dict, machine_id: str, kind: str) -> int:
+    train_path, test_path, label_path, parts = download_smd_machine(spec, machine_id)
+    rows = list(iter_smd_rows(train_path, test_path, label_path, spec))
+    expected = int(parts["train"]["rows"]) + int(parts["test"]["rows"])
+    if len(rows) != expected:
+        raise ProviderError(f"{machine_id}: parsed {len(rows)} rows, manifest expects {expected}")
+    written = write_arff(
+        dest,
+        machine_id,
+        [f"f{i}" for i in range(int(spec["features"]))],
+        rows,
+        [
+            ("provider", "smd"),
+            ("kind", kind),
+            ("machine", parts["train"]["machine"]),
+            ("source", parts["train"]["path"]),
+            ("repo", spec["repo"]),
+            ("commit", spec["commit"]),
+            ("license", spec["license"]),
+            ("rows", str(len(rows))),
+            ("train_rows", str(parts["train"]["rows"])),
+            ("test_rows", str(parts["test"]["rows"])),
+            ("anomaly", "test_label 1 -> class -1, otherwise 0; train is class 0"),
+        ],
+    )
+    return written
+
+
+def smoke_smd(spec: dict) -> None:
+    folder = probe_dir("smd")
+    smoke_machine = spec["smoke_machine"]
+    machine_id = next(
+        (entry["id"] for entry in spec["files"] if entry.get("machine") == smoke_machine),
+        None,
+    )
+    if machine_id is None:
+        raise ProviderError(f"smd smoke_machine {smoke_machine} is not in the manifest")
+    dest = ensure_inside(folder / f"{machine_id}.arff", folder)
+    write_smd_cut(dest, spec, machine_id, "smoke")
+    table = load_arff(dest)
+    labels = set(table.labels)
+    if -1 not in labels or 0 not in labels:
+        raise ProviderError(f"{dest.name}: classes are {sorted(labels)}, expected -1 and 0")
+    if table.n_features != int(spec["features"]):
+        raise ProviderError(f"{dest.name}: expected {spec['features']} features, got {table.n_features}")
+    print(f"smoke smd: {machine_id} {table.n_rows} rows, classes {sorted(labels)}", flush=True)
+
+
+def eval_smd(spec: dict) -> None:
+    folder = ensure_inside(ROOT / "external" / "smd", ROOT / "external")
+    expected = {
+        ensure_inside(ROOT / smd_parts(spec, machine_id)["train"]["output"], ROOT / "external")
+        for machine_id in smd_machine_ids(spec)
+    }
+    if not folder.is_dir():
+        raise ProviderError("missing external/smd (run providers/fetch.py smd)")
+    found = {path.resolve() for path in folder.glob("*.arff")}
+    if found != expected:
+        missing = sorted(str(path.relative_to(ROOT)) for path in expected - found)
+        extra = sorted(str(path.relative_to(ROOT)) for path in found - expected)
+        raise ProviderError(f"smd files mismatch, missing={missing}, extra={extra}")
+    for machine_id in smd_machine_ids(spec):
+        parts = smd_parts(spec, machine_id)
+        path = ensure_inside(ROOT / parts["train"]["output"], ROOT / "external")
+        table = load_arff(path)
+        expected_rows = int(parts["train"]["rows"]) + int(parts["test"]["rows"])
+        if table.n_rows != expected_rows or comment_int(table, "rows") != expected_rows:
+            raise ProviderError(f"{path.name}: expected {expected_rows} rows, found {table.n_rows}")
+        if table.n_features != int(spec["features"]):
+            raise ProviderError(f"{path.name}: expected {spec['features']} features, got {table.n_features}")
+        labels = set(table.labels)
+        if -1 not in labels or 0 not in labels:
+            raise ProviderError(f"{path.name}: classes are {sorted(labels)}, expected -1 and 0")
+        print(f"eval smd: {path.name} {table.n_rows} rows", flush=True)
+
+
+SMOKE = {
+    "sesame": smoke_sesame,
+    "munich": smoke_munich,
+    "skab": smoke_skab,
+    "rialto": smoke_rialto,
+    "powersupply": smoke_powersupply,
+    "gecco": smoke_gecco,
+    "smd": smoke_smd,
+}
+EVAL = {
+    "sesame": eval_sesame,
+    "munich": eval_munich,
+    "skab": eval_skab,
+    "rialto": eval_rialto,
+    "powersupply": eval_powersupply,
+    "gecco": eval_gecco,
+    "smd": eval_smd,
+}
 
 
 def run_ids(manifest: dict, ids: list[str], evaluators: dict) -> None:

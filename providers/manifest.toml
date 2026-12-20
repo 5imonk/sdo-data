@@ -302,3 +302,210 @@ path = "data/valve2/3.csv"
 bytes = 96048
 blob = "12475370ef2d4817ce7158dcb42b4664442c8a41"
 output = "external/skab/valve2_3.arff"
+
+# GitHub repo vlosing/driftDatasets has no SPDX license. Public research dump
+# of Losing, Hammer, Wersing 2016. Space-separated, 27 features, labels 0-9.
+# No id column and no clock.
+[providers.rialto]
+task = "cluster"
+license = "unspecified"
+license_url = "https://github.com/vlosing/driftDatasets"
+record = "https://github.com/vlosing/driftDatasets"
+commit = "01d08dec716870a36ea793e26e7e896ba921fe5d"
+citation = "Losing, Hammer, Wersing 2016"
+features = 27
+rows = 82250
+smoke_rows = 2000
+
+[[providers.rialto.files]]
+id = "rialto"
+role = "data"
+source = "rialto.data"
+url = "https://raw.githubusercontent.com/vlosing/driftDatasets/01d08dec716870a36ea793e26e7e896ba921fe5d/realWorld/rialto/rialto.data"
+bytes = 10239344
+blob = "87d6693ef7acb30e1daac126ea6f5f3b4553b65f"
+output = "external/rialto.arff"
+
+[[providers.rialto.files]]
+id = "rialto"
+role = "labels"
+source = "rialto.labels"
+url = "https://raw.githubusercontent.com/vlosing/driftDatasets/01d08dec716870a36ea793e26e7e896ba921fe5d/realWorld/rialto/rialto.labels"
+bytes = 164500
+blob = "24e5daa6bf0f21b3afd62d421aa799eb9c730b5e"
+output = "external/rialto.arff"
+
+# Harvard Dataverse file powersupply.arff. Deposit is CC0; origin Zhu.
+# File starts at @data. Two features, class 0-23. Row count fixed on first fetch:
+# 29928 data rows (USP CSV copies differ by one trailing-comma row).
+[providers.powersupply]
+task = "cluster"
+license = "CC0-1.0"
+license_url = "https://creativecommons.org/publicdomain/zero/1.0/"
+record = "https://doi.org/10.7910/DVN/ELFPEM"
+file_doi = "10.7910/DVN/ELFPEM/UCUANP"
+origin = "Zhu, stream data"
+features = 2
+rows = 29928
+smoke_rows = 2000
+
+[[providers.powersupply.files]]
+id = "powersupply"
+source = "powersupply.arff"
+url = "https://dataverse.harvard.edu/api/access/datafile/2799439"
+bytes = 638451
+md5 = "3c83a7b4028eb549eb0e4ccf4c4f4047"
+output = "external/powersupply.arff"
+
+# Column 0 is a running id 1..n and is dropped. Time is a per-row clock:
+# attribute `time`, whole seconds since the first kept row. Rows with a
+# missing sensor (NA) are dropped; the original clock of kept rows stays,
+# gaps included. One DST fallback on 2016-10-30 makes time go backwards.
+# EVENT TRUE is class -1, otherwise 0. load_arff cannot read NA.
+[providers.gecco]
+task = "outlier"
+license = "CC-BY-4.0"
+license_url = "https://creativecommons.org/licenses/by/4.0/"
+record = "https://zenodo.org/records/3884398"
+doi = "10.5281/zenodo.3884398"
+id_column = 0
+id_origin = 1
+time_column = "Time"
+time_attribute = "time"
+time_format = "%Y-%m-%d %H:%M:%S"
+event_column = "EVENT"
+positive_value = "TRUE"
+positive_class = -1
+negative_class = 0
+features = 9
+rows = 138521
+source_rows = 139566
+dropped_missing = 1045
+header = [
+  "",
+  "Time",
+  "Tp",
+  "Cl",
+  "pH",
+  "Redox",
+  "Leit",
+  "Trueb",
+  "Cl_2",
+  "Fm",
+  "Fm_2",
+  "EVENT",
+]
+sensor_columns = ["Tp", "Cl", "pH", "Redox", "Leit", "Trueb", "Cl_2", "Fm", "Fm_2"]
+
+[[providers.gecco.files]]
+id = "gecco2018"
+source = "1_gecco2018_water_quality.csv"
+url = "https://zenodo.org/api/records/3884398/files/1_gecco2018_water_quality.csv/content"
+bytes = 10784171
+md5 = "270bbe949b418e5d2d1dc47276fcc332"
+output = "external/gecco2018.arff"
+
+# One machine from each SMD group. 38 features, no timestamps.
+# Train rows are class 0 (the normal first half). Test rows use test_label:
+# 1 becomes class -1, otherwise 0. interpretation_label is not a cut.
+[providers.smd]
+task = "outlier"
+license = "MIT"
+license_url = "https://opensource.org/licenses/MIT"
+repo = "https://github.com/NetManAIOps/OmniAnomaly"
+commit = "7fb0e0acf89ea49908896bcc9f9e80fcfff6baf4"
+features = 38
+positive_value = 1
+positive_class = -1
+negative_class = 0
+smoke_machine = "machine-1-1"
+
+[[providers.smd.files]]
+id = "machine_1_1"
+machine = "machine-1-1"
+role = "train"
+path = "ServerMachineDataset/train/machine-1-1.txt"
+bytes = 9739818
+blob = "01303e82d3033210d1bfd6272199fc42f2cf82d1"
+rows = 28479
+output = "external/smd/machine_1_1.arff"
+
+[[providers.smd.files]]
+id = "machine_1_1"
+machine = "machine-1-1"
+role = "test"
+path = "ServerMachineDataset/test/machine-1-1.txt"
+bytes = 9739818
+blob = "0c48ff71d3d72128731b7045f49a33d9383a969e"
+rows = 28479
+output = "external/smd/machine_1_1.arff"
+
+[[providers.smd.files]]
+id = "machine_1_1"
+machine = "machine-1-1"
+role = "test_label"
+path = "ServerMachineDataset/test_label/machine-1-1.txt"
+bytes = 56958
+blob = "2b1063d42ba0fa3db0fd9296e4686cb4bca50260"
+rows = 28479
+output = "external/smd/machine_1_1.arff"
+
+[[providers.smd.files]]
+id = "machine_2_1"
+machine = "machine-2-1"
+role = "train"
+path = "ServerMachineDataset/train/machine-2-1.txt"
+bytes = 8103006
+blob = "85e6986e5955ad1137ee0492ab663c9998ab8c2b"
+rows = 23693
+output = "external/smd/machine_2_1.arff"
+
+[[providers.smd.files]]
+id = "machine_2_1"
+machine = "machine-2-1"
+role = "test"
+path = "ServerMachineDataset/test/machine-2-1.txt"
+bytes = 8103348
+blob = "f6d71b1f1595d2333dd963b39e4c54d5812cb7c8"
+rows = 23694
+output = "external/smd/machine_2_1.arff"
+
+[[providers.smd.files]]
+id = "machine_2_1"
+machine = "machine-2-1"
+role = "test_label"
+path = "ServerMachineDataset/test_label/machine-2-1.txt"
+bytes = 47388
+blob = "d072491a7f5d4fc5d6854e5d9cb782352834adcf"
+rows = 23694
+output = "external/smd/machine_2_1.arff"
+
+[[providers.smd.files]]
+id = "machine_3_1"
+machine = "machine-3-1"
+role = "train"
+path = "ServerMachineDataset/train/machine-3-1.txt"
+bytes = 9815400
+blob = "e2e5d6b3382370e36b2336dcde0d388a125eb016"
+rows = 28700
+output = "external/smd/machine_3_1.arff"
+
+[[providers.smd.files]]
+id = "machine_3_1"
+machine = "machine-3-1"
+role = "test"
+path = "ServerMachineDataset/test/machine-3-1.txt"
+bytes = 9815400
+blob = "936b6ddf1b981f049dca104c135b5e057fa41f7d"
+rows = 28700
+output = "external/smd/machine_3_1.arff"
+
+[[providers.smd.files]]
+id = "machine_3_1"
+machine = "machine-3-1"
+role = "test_label"
+path = "ServerMachineDataset/test_label/machine-3-1.txt"
+bytes = 57400
+blob = "46242ec08583cddd5f08dcfe3191cef3f5a88624"
+rows = 28700
+output = "external/smd/machine_3_1.arff"

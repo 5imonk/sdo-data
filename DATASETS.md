@@ -33,6 +33,10 @@ Built by `python3 providers/fetch.py`. Details and commands: [README.md](README.
 | `external/sensor.arff` | Same record. Classic cluster labels. The full stream is on the order of two million rows; the cut is the first 80,000. |
 | `external/munich_mvgrad_2023-06.arff` | Zenodo 16947276, ODbL. One mode (MVG Rad) and one month, the published June 2023 sample, 95,513 rows. Features are start latitude, start longitude, and local hour. Class `0`. Score it with temporal silhouette and the scatter, not ARI. |
 | `external/skab/*.arff` | waico/SKAB. Short multivariate sensor runs with a point anomaly label. Anomaly `1` is class `-1`. Attribute `time` is seconds since the first `datetime` of that file. `--task outlier`. One folder, so the eval list can offer the files as one glob. |
+| `external/rialto.arff` | Losing drift dump. 82,250 points, 27 features, ten classes, real concept drift. No id, no clock. The GitHub repo has no SPDX license. |
+| `external/powersupply.arff` | MOA / Zhu via Harvard Dataverse, CC0. 29,928 points, 2 features, 24 hour classes. |
+| `external/gecco2018.arff` | Zenodo 3884398, CC BY 4.0. Water-quality sensors. Running id dropped. NA rows dropped. Attribute `time` is seconds since the first kept stamp. `EVENT` `TRUE` is class `-1`. `--task outlier`. |
+| `external/smd/*.arff` | OmniAnomaly Server Machine Dataset, MIT. Three machines, one per group. 38 features. Train is class `0`, test labels `1` become `-1`. `--task outlier`. Not all 28 machines. |
 
 Same Zenodo record, not shipped: `KDD99_F.txt`, `Dim-*.txt`, `EDS*.txt`. KDD-99 is large, badly imbalanced, and a poor anomaly benchmark.
 
@@ -45,6 +49,10 @@ Same Zenodo record, not shipped: `KDD99_F.txt`, `Dim-*.txt`, `EDS*.txt`. KDD-99 
 | Sesame (`covertype`, `insects`, `sensor`) | No clock. Column 0 is the running row index `0, 1, 2, …`. | Index dropped after it is checked. Row order is the stream. |
 | Munich | `starttime` and `endtime`, Unix seconds. Rows are grouped by vehicle, so the stamp jumps and is not one stream clock. | Hour of `starttime` in `Europe/Berlin` as feature `hour` (`0`–`23`). The stamps themselves are absent. |
 | SKAB | `datetime` on every row, `YYYY-MM-DD HH:MM:SS`. Each file is its own run of about 15–20 minutes. The step is usually one second. Every file also has gaps (often 2 seconds, sometimes tens or a few minutes). | Attribute `time`, whole seconds since the first stamp of **that file**, so row 0 is `0`. Gaps stay. `changepoint` stays dropped. Comment `time_origin` records the first stamp. |
+| Rialto | No clock. Space-separated features and a separate labels file. | No `time` column. Row order is the stream. |
+| Powersupply | No clock. Class `0`–`23` is the hour label, not a timestamp. | No `time` column. |
+| GECCO 2018 | `Time` on every row, `YYYY-MM-DD HH:MM:SS`. The usual step is one minute. Column 0 is a running id `1…n`. Some rows have `NA` sensors. One DST fallback on 2016-10-30 makes the naive clock go backwards. | Id dropped. NA rows dropped. Attribute `time`, whole seconds since the first **kept** stamp, so the first kept row is `0`. Gaps stay, including the DST step. Comment `time_origin` records that stamp. |
+| SMD | No timestamps. Train then test, in file order. | No `time` column. Train rows are class `0`; test uses `test_label`. |
 
 `t0` is per file. Valve runs sit one after another on the clock, and a shared origin would make the later files start at thousands of seconds. Each ARFF is its own stream.
 
@@ -60,8 +68,6 @@ Same test as above: numeric, one row one point, a label per row, small enough fo
 
 ### Cluster labels, same provider shape
 
-- **Powersupply** (MOA). About 30,000 points, 2 features, 24 classes (hour). Small classic.
-- **Rialto**. About 80,000 points, ten classes, real concept drift. A good size for a search and a scatter. Ahead of Poker-Hand.
 - **Poker-Hand**. About one million points, ten discrete features, ten classes. ARI is possible, the geometry is weak. Optional, after Insects and Rialto.
 
 **CoverType full** (581,012) is a second Sesame file, not a new source. A release run can take it. A wide search will be slow. Ship it only when a run actually needs the tail of the stream.
@@ -74,9 +80,8 @@ Munich is the one spatial cut. **NYC TLC** is the next if the stream has to cove
 
 ### Anomalies, multivariate, point labels
 
-- **SMD** (Server Machine Dataset). 28 machines, 38 features, labels on the test portion. Closer to this method than a univariate benchmark.
+- **SMD**, remaining machines. Three machines are already cuts. The other 25 have the same shape.
 - **SMAP / MSL** (NASA telemetry). Same shape, widely used, middling size.
-- **GECCO 2018** (water quality). One short multivariate stream.
 
 **APEX-IDS2026** is the interesting new attack stream, with two traps. 141 million flows do not fit: one day or a prefix. Drop features that show up almost only on attacks, and duplicate flows. For ROC, attacks are `-1` and normal flows are `0`. A second file with the attack type as the class only if those leaking features are already gone. CC BY 4.0.
 

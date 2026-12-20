@@ -9,6 +9,7 @@ that the eval binary sees. Probes never land in external/.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import math
 import sys
@@ -41,6 +42,45 @@ def load_manifest() -> dict:
     if not isinstance(providers, dict) or not providers:
         raise ProviderError(f"{MANIFEST}: missing [providers.*] tables")
     return data
+
+
+def validate_manifest(data: dict) -> None:
+    """Schema-Check für providers/manifest.toml nach dem TOML-Laden."""
+    providers = data.get("providers")
+    if not isinstance(providers, dict) or not providers:
+        raise ProviderError("manifest: missing [providers.*] tables")
+    allowed_tasks = {"cluster", "outlier"}
+    for provider_id, spec in providers.items():
+        if not isinstance(spec, dict):
+            raise ProviderError(f"{provider_id}: manifest entry must be a table")
+        if "task" in spec and spec["task"] not in allowed_tasks:
+            raise ProviderError(f"{provider_id}: invalid task {spec['task']!r}")
+        if "files" not in spec:
+            raise ProviderError(f"{provider_id}: manifest has no files")
+        files = spec["files"]
+        if not isinstance(files, list) or not files:
+            raise ProviderError(f"{provider_id}: files must be a non-empty list")
+        for entry in files:
+            if not isinstance(entry, dict):
+                raise ProviderError(f"{provider_id}: file entry must be a table")
+            if "id" not in entry and "path" not in entry:
+                raise ProviderError(f"{provider_id}: file entry missing id/path")
+            if "output" not in entry:
+                raise ProviderError(f"{provider_id}: file entry missing output")
+            if "url" in entry and not entry["url"].startswith("https://"):
+                raise ProviderError(f"{provider_id}: url must be https: {entry['url']}")
+            if not str(Path(entry["output"])).startswith("external/"):
+                raise ProviderError(
+                    f"{provider_id}: output must start with external/: {entry['output']}"
+                )
+            if (
+                "size" not in entry
+                and "md5" not in entry
+                and "blob" not in entry
+            ):
+                raise ProviderError(
+                    f"{provider_id}: file entry needs at least one checksum (size/md5/blob)"
+                )
 
 
 def provider_ids(manifest: dict) -> list[str]:
@@ -129,6 +169,7 @@ def download_file(
     blob: str | None = None,
 ) -> Path:
     """Download `url` to `dest`. Reuse the file when the manifest checksum matches."""
+    dest = ensure_inside(dest, ROOT)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if file_matches(dest, size=size, md5=md5, blob=blob):
         print(f"cache hit {dest.relative_to(ROOT)}", flush=True)
@@ -383,6 +424,45 @@ def open_sesame_body(path: Path, id_column: int, max_rows: int):
             yield [tok for i, tok in enumerate(cols) if i != id_column]
 
 
+def iter_sesame_body_validated(path: Path, id_column: int, max_rows: int):
+    """Yield feature tokens (id dropped) while validating the running index.
+
+    Returns a tuple ``(iterator, state)`` where ``state`` is a dict filled
+    during iteration with ``fields``, ``kept`` and ``exhausted``.
+    The source is read exactly once.
+    """
+    state: dict = {"fields": 0, "kept": 0, "exhausted": False}
+
+    def gen():
+        with path.open(encoding="utf-8", newline="") as handle:
+            for line in handle:
+                if state["kept"] >= max_rows:
+                    state["exhausted"] = True
+                    return
+                cols = line.split()
+                if not cols:
+                    continue
+                if state["fields"] == 0:
+                    state["fields"] = len(cols)
+                elif len(cols) != state["fields"]:
+                    raise ProviderError(
+                        f"{path.name}: row {state['kept']} has {len(cols)} fields, expected {state['fields']}"
+                    )
+                if id_column < 0 or id_column >= len(cols) - 1:
+                    raise ProviderError(f"id column {id_column} is not a feature column")
+                running_index(cols[id_column], state["kept"])
+                body = [tok for i, tok in enumerate(cols) if i != id_column]
+                if len(body) < 2:
+                    raise ProviderError(
+                        f"sesame row {state['kept']}: nothing left after dropping the id"
+                    )
+                state["kept"] += 1
+                yield body
+            state["exhausted"] = True
+
+    return gen(), state
+
+
 def comment_int(table: ArffTable, key: str) -> int:
     try:
         return int(table.comments[key])
@@ -458,6 +538,8 @@ def smoke_sesame(spec: dict) -> None:
             raise ProviderError(f"{entry['source']}: prefix reader kept more than {limit} bytes")
         text = complete_text(blob)
         rows = list(sesame_rows(text.splitlines(), id_column, None))
+        if not rows:
+            raise ProviderError(f"{entry['source']}: prefix has no rows")
         classes = {row[-1] for row in rows}
         if len(classes) < 2:
             raise ProviderError(f"{entry['source']}: prefix has classes {sorted(classes)}")
@@ -601,7 +683,11 @@ def parse_skab(path: Path, spec: dict) -> tuple[list[str], list[list[str]], str]
         if seconds < previous:
             raise ProviderError(f"{path}: row {index} time {seconds} is before {previous}")
         previous = seconds
-        label = spec["positive_class"] if float(record[anomaly_at]) == positive else spec["negative_class"]
+        try:
+            anomaly_value = float(record[anomaly_at])
+        except ValueError as exc:
+            raise ProviderError(f"{path}: row {index} anomaly {record[anomaly_at]!r} is not a number") from exc
+        label = spec["positive_class"] if anomaly_value == positive else spec["negative_class"]
         rows.append([record[i].strip() for i in keep] + [str(seconds), str(int(label))])
     return names, rows, origin.strftime(time_format)
 
@@ -753,17 +839,27 @@ def run_ids(manifest: dict, ids: list[str], evaluators: dict) -> None:
 
 
 def main(argv: list[str]) -> None:
-    args = argv[1:]
-    evaluate = False
-    if args and args[0] == "--eval":
-        evaluate = True
-        args = args[1:]
+    parser = argparse.ArgumentParser(
+        description="Smoke checks for the sdo-data providers."
+    )
+    parser.add_argument(
+        "--eval",
+        action="store_true",
+        help="check the files in external/ that the eval binary sees",
+    )
+    parser.add_argument(
+        "providers",
+        nargs="*",
+        help="provider id(s) to check (default: all)",
+    )
+    args = parser.parse_args(argv[1:])
     manifest = load_manifest()
-    ids = args or provider_ids(manifest)
+    validate_manifest(manifest)
+    ids = args.providers or provider_ids(manifest)
     unknown = [item for item in ids if item not in manifest["providers"]]
     if unknown:
         raise ProviderError(f"unknown provider {unknown[0]!r}")
-    run_ids(manifest, ids, EVAL if evaluate else SMOKE)
+    run_ids(manifest, ids, EVAL if args.eval else SMOKE)
 
 
 if __name__ == "__main__":
@@ -771,4 +867,7 @@ if __name__ == "__main__":
         main(sys.argv)
     except ProviderError as exc:
         print(str(exc), file=sys.stderr)
+        raise SystemExit(1) from exc
+    except Exception as exc:  # pragma: no cover - unexpected errors get a clean message
+        print(f"unexpected error: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc

@@ -34,23 +34,23 @@ def build_sesame(spec: dict) -> None:
             size=int(entry["bytes"]),
             md5=entry["md5"],
         )
-        # Check the running id on the kept rows before the column is dropped.
-        fields, rows, exhausted = smoke.source_exhausted_sesame(src, id_column, cap)
+        # Single pass: validate the running id and emit feature rows at once.
+        body_iter, state = smoke.iter_sesame_body_validated(src, id_column, cap)
         dest = output_path(entry["output"])
         written = smoke.write_arff(
             dest,
             entry["id"],
-            [f"f{i}" for i in range(fields - 2)],
-            smoke.open_sesame_body(src, id_column, rows),
+            [f"f{i}" for i in range(state["fields"] - 2)],
+            body_iter,
             [
                 ("provider", "sesame"),
                 ("task", spec["task"]),
                 ("source", entry["source"]),
                 ("record", spec["record"]),
                 ("license", spec["license"]),
-                ("rows", str(rows)),
+                ("rows", str(state["kept"])),
                 ("row_cap", str(cap)),
-                ("source_exhausted", "true" if exhausted else "false"),
+                ("source_exhausted", "true" if state["exhausted"] else "false"),
                 ("id_column_dropped", "0"),
                 (
                     "id_check",
@@ -58,9 +58,11 @@ def build_sesame(spec: dict) -> None:
                 ),
             ],
         )
-        if written != rows:
+        if written != state["kept"]:
             dest.unlink(missing_ok=True)
-            raise smoke.ProviderError(f"{entry['output']}: wrote {written} rows, scan kept {rows}")
+            raise smoke.ProviderError(
+                f"{entry['output']}: wrote {written} rows, scan kept {state['kept']}"
+            )
         print(f"wrote {entry['output']} ({written} rows)", flush=True)
 
 
@@ -103,8 +105,12 @@ def build_munich(spec: dict) -> None:
 def build_skab(spec: dict) -> None:
     folder = smoke.ensure_inside(ROOT / "external" / "skab", ROOT / "external")
     folder.mkdir(parents=True, exist_ok=True)
-    for stale in folder.glob("*.arff"):
-        stale.unlink()
+    expected = {smoke.skab_output_name(entry["path"]) for entry in spec["files"]}
+    for existing in folder.glob("*.arff"):
+        rel = existing.relative_to(ROOT)
+        if str(rel) not in expected:
+            existing.unlink()
+            print(f"removed stale {rel}", flush=True)
     for entry in spec["files"]:
         rel = entry["path"]
         expected_out = smoke.skab_output_name(rel)
@@ -144,8 +150,17 @@ BUILDERS = {"sesame": build_sesame, "munich": build_munich, "skab": build_skab}
 
 def eval_provider(provider_id: str) -> None:
     script = Path(__file__).resolve().with_name("smoke.py")
-    result = subprocess.run([sys.executable, str(script), "--eval", provider_id], check=False)
+    result = subprocess.run(
+        [sys.executable, str(script), "--eval", provider_id],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
     if result.returncode != 0:
+        if result.stderr:
+            print(result.stderr, end="")
+        if result.stdout:
+            print(result.stdout, end="")
         raise SystemExit(result.returncode)
 
 

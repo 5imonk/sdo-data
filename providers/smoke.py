@@ -3,6 +3,7 @@
 
 `python3 providers/smoke.py` reaches each source, writes a small ARFF under
 cache/smoke/, and reads it with the same rules as sdo-eval `load_arff`.
+A column named `time` or `timestamp` is the clock, not a feature.
 `python3 providers/smoke.py --eval [provider]` checks the files in external/
 that the eval binary sees. Probes never land in external/.
 """
@@ -301,25 +302,69 @@ def write_arff(path: Path, relation: str, attributes: list[str], rows, comments:
 
 
 class ArffTable:
-    def __init__(self, path: Path, comments: dict[str, str], n_features: int, features: list[float], labels: list[int]):
+    def __init__(
+        self,
+        path: Path,
+        comments: dict[str, str],
+        n_features: int,
+        features: list[float],
+        labels: list[int],
+        times: list[float] | None = None,
+    ):
         self.path = path
         self.comments = comments
         self.n_features = n_features
         self.features = features
         self.labels = labels
+        self.times = times
 
     @property
     def n_rows(self) -> int:
         return len(self.labels)
 
 
+def attribute_name(line: str) -> str | None:
+    """Name from an `@attribute` line, matching sdo-eval `src/arff.rs`."""
+    rest: str | None = None
+    for prefix in ("@attribute", "@ATTRIBUTE", "@Attribute"):
+        if line.startswith(prefix):
+            rest = line[len(prefix) :].strip()
+            break
+    if rest is None or not rest:
+        return None
+    if rest[0] in {"'", '"'}:
+        quote = rest[0]
+        name = rest[1:].split(quote, 1)[0]
+    else:
+        name = rest.split()[0]
+    return name or None
+
+
+def time_column(names: list[str], n_cols: int) -> int | None:
+    """Index of `time` or `timestamp` when the attribute list matches the row width."""
+    if len(names) != n_cols:
+        return None
+    for index, name in enumerate(names):
+        lowered = name.lower()
+        if lowered == "time" or lowered == "timestamp":
+            return index
+    return None
+
+
 def load_arff(path: Path) -> ArffTable:
-    """Numeric ARFF reader aligned with sdo-eval `src/arff.rs` `load_arff`."""
+    """Numeric ARFF reader aligned with sdo-eval `src/arff.rs` `load_arff`.
+
+    The last column is the class. An attribute named `time` or `timestamp`
+    (any case) is the clock and does not count toward `n_features`.
+    """
     comments: dict[str, str] = {}
     in_data = False
+    names: list[str] = []
     n_features: int | None = None
     features: list[float] = []
     labels: list[int] = []
+    times: list[float] = []
+    saw_time = False
     with path.open(encoding="utf-8", newline="") as handle:
         for line_no, line in enumerate(handle, start=1):
             trimmed = line.strip()
@@ -331,6 +376,10 @@ def load_arff(path: Path) -> ArffTable:
             if not in_data:
                 if trimmed.lower() == "@data":
                     in_data = True
+                    continue
+                name = attribute_name(trimmed)
+                if name is not None:
+                    names.append(name)
                 continue
             cols: list[float] = []
             for part in trimmed.split(","):
@@ -343,13 +392,30 @@ def load_arff(path: Path) -> ArffTable:
                     raise ProviderError(f"{path}:{line_no}: not a number: {part}") from exc
             if len(cols) < 2:
                 raise ProviderError(f"{path}:{line_no}: expected at least one feature and a class")
-            label = rust_round(cols.pop())
+            time_idx = time_column(names, len(cols))
+            class_idx = len(cols) - 1
+            if time_idx is not None and time_idx == class_idx:
+                raise ProviderError(f"{path}:{line_no}: time column cannot be the class")
+            row: list[float] = []
+            for index, value in enumerate(cols):
+                if index == class_idx:
+                    continue
+                if time_idx is not None and index == time_idx:
+                    continue
+                row.append(value)
+            if not row:
+                raise ProviderError(
+                    f"{path}:{line_no}: expected at least one feature besides time and class"
+                )
             if n_features is None:
-                n_features = len(cols)
-            elif len(cols) != n_features:
-                raise ProviderError(f"{path}:{line_no}: expected {n_features} features, got {len(cols)}")
-            features.extend(cols)
-            labels.append(label)
+                n_features = len(row)
+            elif len(row) != n_features:
+                raise ProviderError(f"{path}:{line_no}: expected {n_features} features, got {len(row)}")
+            if time_idx is not None:
+                saw_time = True
+                times.append(cols[time_idx])
+            features.extend(row)
+            labels.append(rust_round(cols[class_idx]))
     if not in_data:
         raise ProviderError(f"{path}: missing @data section")
     if not labels:
@@ -358,7 +424,7 @@ def load_arff(path: Path) -> ArffTable:
         raise ProviderError(f"{path}: need at least one feature column")
     if len(labels) < MIN_ROWS:
         raise ProviderError(f"{path}: only {len(labels)} rows (need at least {MIN_ROWS})")
-    return ArffTable(path, comments, n_features, features, labels)
+    return ArffTable(path, comments, n_features, features, labels, times if saw_time else None)
 
 
 def feature_column(table: ArffTable, index: int) -> list[float]:
@@ -645,6 +711,8 @@ def smoke_munich(spec: dict) -> None:
     )
     table = load_arff(dest)
     assert_bounds(table, spec)
+    if table.times is not None:
+        raise ProviderError(f"{dest.name}: munich has no time column")
     if table.n_rows != limit:
         raise ProviderError(f"munich probe has {table.n_rows} rows, expected {limit}")
     print(f"smoke munich: {table.n_rows} rows, class 0, lat/lon inside the city box", flush=True)
@@ -751,9 +819,13 @@ def assert_time_attribute(table: ArffTable, attribute: str, *, monotonic: bool) 
     names = attribute_names(table.path)
     if len(names) < 2 or names[-1] != "class" or names[-2] != attribute:
         raise ProviderError(f"{table.path}: expected attribute {attribute} immediately before class")
-    if table.n_features != len(names) - 1:
+    if table.n_features != len(names) - 2:
         raise ProviderError(f"{table.path}: feature count does not match the attribute list")
-    column = feature_column(table, table.n_features - 1)
+    if table.times is None:
+        raise ProviderError(f"{table.path}: missing time column")
+    column = table.times
+    if len(column) != table.n_rows:
+        raise ProviderError(f"{table.path}: time column has {len(column)} values, expected {table.n_rows}")
     if column[0] != 0.0:
         raise ProviderError(f"{table.path}: time does not start at 0")
     if any(abs(value - round(value)) > 1e-9 for value in column):
@@ -799,9 +871,11 @@ def smoke_skab(spec: dict) -> None:
     labels = set(table.labels)
     if -1 not in labels or 0 not in labels:
         raise ProviderError(f"{dest.name}: classes are {sorted(labels)}, expected -1 and 0")
+    if table.n_features != 8:
+        raise ProviderError(f"{dest.name}: expected 8 sensor features, got {table.n_features}")
     assert_skab_time(table, spec["time_attribute"])
     print(
-        f"smoke skab: {Path(source).name} {table.n_rows} rows, classes {sorted(labels)}, time 0..{int(feature_column(table, table.n_features - 1)[-1])}",
+        f"smoke skab: {Path(source).name} {table.n_rows} rows, classes {sorted(labels)}, time 0..{int(table.times[-1])}",
         flush=True,
     )
 
@@ -827,6 +901,8 @@ def eval_munich(spec: dict) -> None:
     if table.n_rows != expected or comment_int(table, "rows") != expected:
         raise ProviderError(f"{path.name}: expected {expected} sample rows, found {table.n_rows}")
     assert_bounds(table, spec)
+    if table.times is not None:
+        raise ProviderError(f"{path.name}: munich has no time column")
     print(f"eval munich: {path.name} {table.n_rows} rows", flush=True)
 
 
@@ -845,6 +921,8 @@ def eval_skab(spec: dict) -> None:
         labels = set(table.labels)
         if -1 not in labels or 0 not in labels:
             raise ProviderError(f"{path.name}: classes are {sorted(labels)}, expected -1 and 0")
+        if table.n_features != 8:
+            raise ProviderError(f"{path.name}: expected 8 sensor features, got {table.n_features}")
         assert_skab_time(table, spec["time_attribute"])
         print(f"eval skab: {path.name} {table.n_rows} rows", flush=True)
 
@@ -1130,10 +1208,14 @@ def smoke_gecco(spec: dict) -> None:
     labels = set(table.labels)
     if -1 not in labels or 0 not in labels:
         raise ProviderError(f"{dest.name}: classes are {sorted(labels)}, expected -1 and 0")
+    if table.n_features != int(spec["features"]):
+        raise ProviderError(
+            f"{dest.name}: expected {spec['features']} sensor features, got {table.n_features}"
+        )
     assert_time_attribute(table, spec["time_attribute"], monotonic=False)
     assert_id_not_written(table)
     print(
-        f"smoke gecco: {table.n_rows} rows, classes {sorted(labels)}, time 0..{int(feature_column(table, table.n_features - 1)[-1])}",
+        f"smoke gecco: {table.n_rows} rows, classes {sorted(labels)}, time 0..{int(table.times[-1])}",
         flush=True,
     )
 
@@ -1147,9 +1229,9 @@ def eval_gecco(spec: dict) -> None:
     expected = int(spec["rows"])
     if table.n_rows != expected or comment_int(table, "rows") != expected:
         raise ProviderError(f"{path.name}: expected {expected} rows, found {table.n_rows}")
-    if table.n_features != int(spec["features"]) + 1:
+    if table.n_features != int(spec["features"]):
         raise ProviderError(
-            f"{path.name}: expected {int(spec['features']) + 1} features including time, got {table.n_features}"
+            f"{path.name}: expected {spec['features']} sensor features, got {table.n_features}"
         )
     labels = set(table.labels)
     if -1 not in labels or 0 not in labels:

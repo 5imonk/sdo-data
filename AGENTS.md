@@ -29,7 +29,7 @@ python3 providers/smoke.py --eval
 
 Python 3.11+ standard library only. Do not add a dependency. `ubuntu-latest` has to run these commands with `python3` and nothing else.
 
-The reader in `smoke.py` follows `sdo-eval` `src/arff.rs`: `@data`, comma-separated numbers, last column class, one feature column at least, same width on every row, at least 100 rows. Class rounding matches Rust `f64::round`.
+The reader in `smoke.py` follows `sdo-eval` `src/arff.rs`: `@data`, comma-separated numbers, last column class, one feature column at least, same width on every row, at least 100 rows. An attribute named `time` or `timestamp` is the clock, not a feature. Class rounding matches Rust `f64::round`.
 
 ## Time
 
@@ -37,7 +37,7 @@ When a source has a per-row clock, keep it. `sdostream` and `sdostream-clust` ta
 
 A running id is not a clock. A stamp that is not the stream order stays out of `time`; a derived hour or day can still be a feature. Record the decision in the manifest and in [DATASETS.md](DATASETS.md#clocks). SKAB and GECCO already have `time`. Sesame, Rialto, Powersupply, and SMD have no clock. Munich keeps the hour and leaves `starttime` out. GECCO drops the running id and NA rows, then writes seconds from the first kept stamp.
 
-The eval binary still passes row numbers `1…n` into `learn` and `load_arff` still min-maxes a `time` column with the features. The column belongs in the cut anyway, so a reader that separates it can use the real clock.
+`sdo-eval` takes `time`/`timestamp` out of the matrix and passes the values to `learn`. Files without that column stay `1…n`. `T` and `target-sampling-rate` use the unit of that clock (seconds for SKAB and GECCO).
 
 ## GitHub Actions
 

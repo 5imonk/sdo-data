@@ -2,7 +2,7 @@
 
 ARFF streams for [sdostream-clust-eval](https://github.com/5imonk/sdo). The folder on disk stays `data` next to the `sdo` checkout. The GitHub remote name is `sdo-data`.
 
-`--data-dir` points at this tree. A run reads numeric ARFF only: the last column is the class, then each feature is min-max scaled to `[0, 1]`. Time is the row number.
+`--data-dir` points at this tree. A run reads numeric ARFF only: the last column is the class. A column named `time` or `timestamp` is the clock passed to `learn`; it is not a feature. Without that column, time is `1…n`. Remaining features are min-max scaled to `[0, 1]`. `T` and `target-sampling-rate` use the unit of that clock (seconds for SKAB and GECCO).
 
 ## Layout
 
@@ -46,7 +46,7 @@ The Sesame files are whitespace-separated `[id features class]`. Column 0 is a r
 
 Munich keeps `startlat`, `startlon`, and the hour of `starttime` in `Europe/Berlin`. The class is `0` on every row (a placeholder, not a label). Latitude stays in 47.9–48.4 and longitude in 11.15–11.9.
 
-SKAB keeps the sensor columns and adds `time`: whole seconds since the first `datetime` of that file, starting at `0`. Gaps in the source clock stay. `changepoint` is dropped. Anomaly `1` becomes class `-1`, otherwise `0`. `data/anomaly-free/` has no anomaly column and is skipped. Use `--task outlier`. The eval binary still feeds row numbers into `learn`; `time` is there for a reader that keeps it out of the feature matrix. See [DATASETS.md](DATASETS.md#clocks).
+SKAB keeps the sensor columns and adds `time`: whole seconds since the first `datetime` of that file, starting at `0`. Gaps in the source clock stay. `changepoint` is dropped. Anomaly `1` becomes class `-1`, otherwise `0`. `data/anomaly-free/` has no anomaly column and is skipped. Use `--task outlier`. `sdo-eval` takes `time` out of the matrix and passes the seconds to `learn`. See [DATASETS.md](DATASETS.md#clocks).
 
 Rialto is space-separated, 27 features, classes `0`–`9`. There is no id column and no clock. The GitHub dump has no SPDX license; the manifest cites Losing, Hammer, Wersing 2016.
 

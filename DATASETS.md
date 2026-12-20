@@ -6,7 +6,7 @@ How this repo chooses a cut, what is already built, and which sources are waitin
 
 `sdostream-clust-eval` loads the whole stream as `Vec<f64>`. The feature matrix alone is `8 · n · d` bytes. About **one million rows** is one release run. A search wants **under a few hundred thousand**. A provider cannot stream a billion rows "on demand". The algorithm needs the matrix locally.
 
-The file is numeric ARFF. The last column is the class. Features are then min-max scaled to `[0, 1]`. The eval stream today passes row numbers `1…n` into `learn`. A clock, when the source has one, is a separate column named `time` so a reader can keep it out of that matrix. See [Clocks](#clocks).
+The file is numeric ARFF. The last column is the class. A column named `time` or `timestamp` is the clock: `sdo-eval` takes it out of the matrix and passes the values to `learn`. Files without that column stay `1…n`. Remaining features are min-max scaled to `[0, 1]`. `T` and `target-sampling-rate` use the unit of that clock (seconds for SKAB and GECCO). See [Clocks](#clocks).
 
 Class `-1` is the outlier label. Outlier ROC uses it. ARI, NMI, and purity ignore it. A stream with no ground truth must use class `0`. Labeling every row `-1` would empty ARI and silhouette.
 
@@ -42,7 +42,7 @@ Same Zenodo record, not shipped: `KDD99_F.txt`, `Dim-*.txt`, `EDS*.txt`. KDD-99 
 
 ## Clocks
 
-`sdostream` and `sdostream-clust` take timestamps as their own `f64` slice, next to the points. This repo can put that slice in the ARFF. The eval binary, as it stands, still builds `1…n` inside `learn` and does not read the column. `load_arff` treats every column except the class as a feature, so a run today min-maxes `time` into the geometry. `load_initial_arff` is the reader that already drops an attribute named `time` or `timestamp` and uses the first value as `t0`.
+`sdostream` and `sdostream-clust` take timestamps as their own `f64` slice, next to the points. This repo puts that slice in the ARFF as `time`. `sdo-eval` `load_arff` takes an attribute named `time` or `timestamp` out of the matrix and passes the values to `learn`. Files without that column stay `1…n`. `T` and `target-sampling-rate` use the unit of that clock (seconds for SKAB and GECCO). `load_initial_arff` uses the first value of that column as `t0`.
 
 | Cut | Clock in the source | In the ARFF |
 | --- | --- | --- |

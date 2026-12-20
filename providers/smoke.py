@@ -252,6 +252,7 @@ def write_arff(path: Path, relation: str, attributes: list[str], rows, comments:
     count = 0
     try:
         with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write("% format_version: 1\n")
             for key, value in comments:
                 handle.write(f"% {key}: {value}\n")
             handle.write(f"@relation {relation}\n")
@@ -496,9 +497,10 @@ def assert_bounds(table: ArffTable, spec: dict) -> None:
         raise ProviderError(f"{table.path}: expected 3 features, got {table.n_features}")
     if any(label != spec["class_value"] for label in table.labels):
         raise ProviderError(f"{table.path}: class is not {spec['class_value']} on every row")
-    lat = feature_column(table, 0)
-    lon = feature_column(table, 1)
-    hour = feature_column(table, 2)
+    width = table.n_features
+    lat = table.features[0::width]
+    lon = table.features[1::width]
+    hour = table.features[2::width]
     if any(value < spec["lat_min"] or value > spec["lat_max"] for value in lat):
         raise ProviderError(f"{table.path}: latitude outside {spec['lat_min']}..{spec['lat_max']}")
     if any(value < spec["lon_min"] or value > spec["lon_max"] for value in lon):
@@ -632,6 +634,7 @@ def parse_skab(path: Path, spec: dict) -> tuple[list[str], list[list[str]], str]
     """
     import csv
     from datetime import datetime
+    from zoneinfo import ZoneInfo
 
     drop = set(spec["drop_columns"])
     anomaly = spec["anomaly_column"]
@@ -639,6 +642,8 @@ def parse_skab(path: Path, spec: dict) -> tuple[list[str], list[list[str]], str]
     time_column = spec["time_column"]
     time_attribute = spec["time_attribute"]
     time_format = spec["time_format"]
+    time_tz = spec.get("time_timezone")
+    zone = ZoneInfo(time_tz) if time_tz else None
     drop.add(time_column)
     with path.open(newline="") as handle:
         reader = csv.reader(handle, delimiter=";")
@@ -666,6 +671,8 @@ def parse_skab(path: Path, spec: dict) -> tuple[list[str], list[list[str]], str]
                 raise ProviderError(f"{path}: ragged row {len(parsed) + 1}")
             try:
                 stamp = datetime.strptime(record[time_at].strip(), time_format)
+                if zone is not None:
+                    stamp = stamp.replace(tzinfo=zone)
             except ValueError as exc:
                 raise ProviderError(f"{path}: row {len(parsed) + 1} datetime {record[time_at]!r}") from exc
             parsed.append((record, stamp))

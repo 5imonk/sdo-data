@@ -24,7 +24,7 @@ python3 providers/fetch.py
 python3 providers/fetch.py sesame
 ```
 
-`smoke.py` checks that each source is reachable and writes a small probe under `cache/smoke/`. Exit code 0 means `sesame`, `munich`, `skab`, `rialto`, `powersupply`, `gecco`, and `smd` all passed. Probes are not written to `external/`.
+`smoke.py` checks that each source is reachable and writes a small probe under `cache/smoke/`. Exit code 0 means `sesame`, `munich`, `skab`, `rialto`, `powersupply`, `gecco`, `smd`, `psm`, `telemanom`, and `calit2` all passed. Probes are not written to `external/`.
 
 `fetch.py` downloads the source, checks it against `providers/manifest.toml`, writes the eval cuts, and then runs `python3 providers/smoke.py --eval` for that provider.
 
@@ -41,6 +41,10 @@ python3 providers/fetch.py sesame
 | `external/powersupply.arff` | 29,928 | cluster | `powersupply.arff`, [Harvard Dataverse](https://doi.org/10.7910/DVN/ELFPEM) | CC0 1.0 |
 | `external/gecco2018.arff` | 138,521 after dropping NA rows | outlier | `1_gecco2018_water_quality.csv`, [Zenodo 3884398](https://zenodo.org/records/3884398) | CC BY 4.0 |
 | `external/smd/machine_{1,2,3}_1.arff` | 3 machines, train then test | outlier | [OmniAnomaly](https://github.com/NetManAIOps/OmniAnomaly) `ServerMachineDataset/` at `7fb0e0a` | MIT |
+| `external/psm.arff` | 217,624 after dropping empty train rows and the overlap | outlier | [RANSynCoders](https://github.com/eBay/RANSynCoders) `data/` at `948e61e` | CC BY 4.0 |
+| `external/smap/A-1.arff` | 11,520 (train then test) | outlier | telemanom SMAP `A-1`, labels from [khundman/telemanom](https://github.com/khundman/telemanom) at `2e6c5b6` | BSD-3-Clause |
+| `external/msl/F-7.arff` | 7,565 (train then test) | outlier | telemanom MSL `F-7`, same labels | BSD-3-Clause |
+| `external/calit2.arff` | 5,040 half-hour slots | outlier | `CalIt2.data` + `CalIt2.events`, [UCI 156](https://archive.ics.uci.edu/dataset/156/calit2+building+people+counts) | CC BY 4.0 |
 
 The Sesame files are whitespace-separated `[id features class]`. Column 0 is a running row index. It is dropped after that is checked; keeping it would become a time axis after min-max. `KDD99_F.txt`, `Dim-*.txt`, and `EDS*.txt` from the same record are not cuts.
 
@@ -55,6 +59,12 @@ Powersupply has two features and class `0`–`23`. The Harvard file starts at `@
 GECCO drops column 0 (a running id `1…n`) and every row with a missing sensor. The nine sensors stay. `Time` becomes attribute `time`: whole seconds since the first kept row, gaps included. `EVENT` `TRUE` is class `-1`, otherwise `0`. Use `--task outlier`.
 
 SMD keeps one machine from each of the three groups: `machine-1-1`, `machine-2-1`, `machine-3-1`. Each cut writes the train half with class `0`, then the test half with `test_label` (`1` becomes `-1`). There are 38 features and no timestamps. `interpretation_label` is unused. The other 25 machines are not cuts. Use `--task outlier`.
+
+PSM writes train then test. Train rows with an empty sensor are dropped. The last train minute and the first test minute are the same row; that test row is dropped. Train is class `0`. Test label `1` becomes `-1`. `timestamp_(min)` becomes attribute `time`: whole seconds since the first kept minute. Use `--task outlier`.
+
+Telemanom keeps one SMAP channel (`A-1`) and one MSL channel (`F-7`). Each cut writes train with class `0`, then test. Inclusive anomaly windows from `labeled_anomalies.csv` become `-1`. SMAP has 25 features, MSL 55. The wall clock is anonymized, so there is no `time` column. The original S3 zip returns 403; fetch reads the original `.npy` arrays from the Hugging Face mirror `appleparan/telemanom` at `2d22e10`. Values are already in `[-1, 1]`; `sdo-eval` still min-maxes. Use `--task outlier`.
+
+CalIt2 joins the two raw rows of each half hour into `in_count` and `out_count`. A slot inside a window from `CalIt2.events` is class `-1`. `date` and `time` become attribute `time`: whole seconds since the first slot. Use `--task outlier`.
 
 Why these cuts, and what a later cut has to satisfy, is in [DATASETS.md](DATASETS.md).
 

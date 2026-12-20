@@ -25,7 +25,7 @@ python3 providers/fetch.py sesame
 python3 providers/smoke.py --eval
 ```
 
-`smoke.py` must exit 0 for `sesame`, `munich`, `skab`, `rialto`, `powersupply`, `gecco`, and `smd`. It writes only under `cache/smoke/`. `fetch.py` writes the eval cuts and then runs `smoke.py --eval` for the provider it just built.
+`smoke.py` must exit 0 for `sesame`, `munich`, `skab`, `rialto`, `powersupply`, `gecco`, `smd`, `psm`, `telemanom`, and `calit2`. It writes only under `cache/smoke/`. `fetch.py` writes the eval cuts and then runs `smoke.py --eval` for the provider it just built.
 
 Python 3.11+ standard library only. Do not add a dependency. `ubuntu-latest` has to run these commands with `python3` and nothing else.
 
@@ -35,7 +35,7 @@ The reader in `smoke.py` follows `sdo-eval` `src/arff.rs`: `@data`, comma-separa
 
 When a source has a per-row clock, keep it. `sdostream` and `sdostream-clust` take timestamps as their own `f64` slice next to the points. Write that clock as attribute `time` (the name `timestamp` is the other one `load_initial_arff` already recognizes): whole seconds since the first stamp of **that file**, so the first row is `0`. Leave gaps as they are. Do not drop the column, and do not rename it into an ordinary feature.
 
-A running id is not a clock. A stamp that is not the stream order stays out of `time`; a derived hour or day can still be a feature. Record the decision in the manifest and in [DATASETS.md](DATASETS.md#clocks). SKAB and GECCO already have `time`. Sesame, Rialto, Powersupply, and SMD have no clock. Munich keeps the hour and leaves `starttime` out. GECCO drops the running id and NA rows, then writes seconds from the first kept stamp.
+A running id is not a clock. A stamp that is not the stream order stays out of `time`; a derived hour or day can still be a feature. Record the decision in the manifest and in [DATASETS.md](DATASETS.md#clocks). SKAB, GECCO, PSM, and CalIt2 already have `time`. Sesame, Rialto, Powersupply, SMD, SMAP, and MSL have no clock. Munich keeps the hour and leaves `starttime` out. GECCO drops the running id and NA rows, then writes seconds from the first kept stamp. PSM drops empty train sensors and the overlapping first test minute, then writes seconds from the first kept stamp. CalIt2 joins two raw rows to one slot, then writes seconds from the first slot. SMAP and MSL keep row order and leave the anonymized clock out.
 
 `sdo-eval` takes `time`/`timestamp` out of the matrix and passes the values to `learn`. Files without that column stay `1…n`. `T` and `target-sampling-rate` use the unit of that clock (seconds for SKAB and GECCO).
 

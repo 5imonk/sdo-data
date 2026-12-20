@@ -105,6 +105,37 @@ def validate_manifest(data: dict) -> None:
                 raise ProviderError("gecco: id_column must be 0")
             if spec.get("time_attribute") != "time":
                 raise ProviderError("gecco: time_attribute must be time")
+        if provider_id == "psm":
+            roles = {entry.get("role") for entry in files}
+            if roles != {"train", "test", "test_label"}:
+                raise ProviderError("psm: files must list role train, test and test_label")
+            if spec.get("time_attribute") != "time":
+                raise ProviderError("psm: time_attribute must be time")
+        if provider_id == "telemanom":
+            roles_by_id: dict[str, set[str]] = {}
+            saw_labels = False
+            for entry in files:
+                role = entry.get("role")
+                if role == "labels":
+                    saw_labels = True
+                    continue
+                channel_id = entry.get("id")
+                if not channel_id or role not in {"train", "test"}:
+                    raise ProviderError("telemanom: each channel file needs id and role train/test")
+                roles_by_id.setdefault(channel_id, set()).add(role)
+            if not saw_labels:
+                raise ProviderError("telemanom: missing labeled_anomalies.csv")
+            if not roles_by_id:
+                raise ProviderError("telemanom: no channels in the manifest")
+            for channel_id, roles in roles_by_id.items():
+                if roles != {"train", "test"}:
+                    raise ProviderError(f"telemanom {channel_id}: need train and test")
+        if provider_id == "calit2":
+            roles = {entry.get("role") for entry in files}
+            if roles != {"data", "events"}:
+                raise ProviderError("calit2: files must list role data and role events")
+            if spec.get("time_attribute") != "time":
+                raise ProviderError("calit2: time_attribute must be time")
 
 
 def provider_ids(manifest: dict) -> list[str]:
@@ -1371,6 +1402,569 @@ def eval_smd(spec: dict) -> None:
         print(f"eval smd: {path.name} {table.n_rows} rows", flush=True)
 
 
+def psm_parts(spec: dict) -> dict[str, dict]:
+    parts = {entry["role"]: entry for entry in spec["files"]}
+    for role in ("train", "test", "test_label"):
+        if role not in parts:
+            raise ProviderError(f"psm: missing {role}")
+    return parts
+
+
+def read_psm_table(path: Path, spec: dict, *, labels: bool) -> tuple[list[float], list[list[str]], list[int] | None]:
+    import csv
+
+    expected = list(spec["header"])
+    features = int(spec["features"])
+    times: list[float] = []
+    rows: list[list[str]] = []
+    label_values: list[int] | None = [] if labels else None
+    with path.open(newline="") as handle:
+        reader = csv.reader(handle)
+        try:
+            header = next(reader)
+        except StopIteration as exc:
+            raise ProviderError(f"{path}: empty csv") from exc
+        if labels:
+            if header != ["timestamp_(min)", "label"]:
+                raise ProviderError(f"{path}: header {header} != ['timestamp_(min)', 'label']")
+        elif header != expected:
+            raise ProviderError(f"{path}: header {header} != manifest")
+        previous: float | None = None
+        for record in reader:
+            if not record or all(not cell.strip() for cell in record):
+                continue
+            width = 2 if labels else features + 1
+            if len(record) != width:
+                raise ProviderError(f"{path}: ragged row {len(times) + 1}")
+            try:
+                stamp = float(record[0])
+            except ValueError as exc:
+                raise ProviderError(f"{path}: row {len(times) + 1} timestamp {record[0]!r}") from exc
+            if stamp != int(stamp):
+                raise ProviderError(f"{path}: row {len(times) + 1} timestamp {stamp} is not an integer minute")
+            if previous is not None and stamp != previous + 1:
+                raise ProviderError(f"{path}: row {len(times) + 1} minute {stamp} does not follow {previous}")
+            previous = stamp
+            times.append(stamp)
+            if labels:
+                try:
+                    value = int(record[1])
+                except ValueError as exc:
+                    raise ProviderError(f"{path}: row {len(times)} label {record[1]!r}") from exc
+                if value not in (0, 1):
+                    raise ProviderError(f"{path}: row {len(times)} label {value} is not 0 or 1")
+                label_values.append(value)
+            else:
+                rows.append([cell.strip() for cell in record[1:]])
+    if not times:
+        raise ProviderError(f"{path}: no data rows")
+    return times, rows, label_values
+
+
+def parse_psm(train_path: Path, test_path: Path, label_path: Path, spec: dict) -> tuple[list[str], list[list[str]], str]:
+    """Drop empty train sensors and the overlapping first test row. Write `time`."""
+    train_times, train_rows, _ = read_psm_table(train_path, spec, labels=False)
+    test_times, test_rows, _ = read_psm_table(test_path, spec, labels=False)
+    label_times, _label_rows, labels = read_psm_table(label_path, spec, labels=True)
+    if labels is None:
+        raise ProviderError(f"{label_path}: missing labels")
+    if len(train_times) != int(spec["source_train_rows"]):
+        raise ProviderError(f"{train_path.name}: {len(train_times)} rows, manifest expects {spec['source_train_rows']}")
+    if len(test_times) != int(spec["source_test_rows"]):
+        raise ProviderError(f"{test_path.name}: {len(test_times)} rows, manifest expects {spec['source_test_rows']}")
+    if label_times != test_times or len(labels) != len(test_times):
+        raise ProviderError(f"{label_path.name}: timestamps do not match {test_path.name}")
+    if train_times[-1] != test_times[0] or train_rows[-1] != test_rows[0]:
+        raise ProviderError("psm: last train row is not the same minute and features as the first test row")
+    dropped_missing = 0
+    kept_train: list[tuple[float, list[str]]] = []
+    for stamp, row in zip(train_times, train_rows):
+        if any(cell == "" for cell in row):
+            dropped_missing += 1
+            continue
+        try:
+            for token in row:
+                float(token)
+        except ValueError as exc:
+            raise ProviderError(f"{train_path.name}: minute {int(stamp)} is not numeric") from exc
+        kept_train.append((stamp, row))
+    if dropped_missing != int(spec["dropped_missing"]):
+        raise ProviderError(f"psm: dropped {dropped_missing} empty train rows, manifest expects {spec['dropped_missing']}")
+    kept_test: list[tuple[float, list[str], int]] = []
+    for stamp, row, label in zip(test_times[1:], test_rows[1:], labels[1:]):
+        if any(cell == "" for cell in row):
+            raise ProviderError(f"{test_path.name}: minute {int(stamp)} has an empty sensor")
+        try:
+            for token in row:
+                float(token)
+        except ValueError as exc:
+            raise ProviderError(f"{test_path.name}: minute {int(stamp)} is not numeric") from exc
+        kept_test.append((stamp, row, label))
+    if int(spec["dropped_overlap"]) != 1:
+        raise ProviderError("psm: dropped_overlap must be 1")
+    kept = [(stamp, row, 0) for stamp, row in kept_train] + kept_test
+    if not kept:
+        raise ProviderError("psm: no rows after dropping empty sensors and the overlap")
+    origin = kept[0][0]
+    names = [f"feature_{i}" for i in range(int(spec["features"]))] + [spec["time_attribute"]]
+    negative = str(int(spec["negative_class"]))
+    positive = str(int(spec["positive_class"]))
+    positive_value = int(spec["positive_value"])
+    rows: list[list[str]] = []
+    previous = 0
+    for index, (stamp, row, label) in enumerate(kept, start=1):
+        seconds = int((stamp - origin) * 60)
+        if seconds < previous:
+            raise ProviderError(f"psm: kept row {index} time {seconds} is before {previous}")
+        previous = seconds
+        klass = positive if label == positive_value else negative
+        rows.append(row + [str(seconds), klass])
+    if len(rows) != int(spec["rows"]):
+        raise ProviderError(f"psm: {len(rows)} kept rows, manifest expects {spec['rows']}")
+    return names, rows, str(int(origin))
+
+
+def download_psm(spec: dict) -> tuple[Path, Path, Path, dict]:
+    parts = psm_parts(spec)
+    paths = []
+    for role in ("train", "test", "test_label"):
+        paths.append(download_listed("psm", parts[role]))
+    return paths[0], paths[1], paths[2], parts
+
+
+def write_psm_cut(dest: Path, spec: dict, kind: str) -> int:
+    train_path, test_path, label_path, parts = download_psm(spec)
+    names, rows, origin = parse_psm(train_path, test_path, label_path, spec)
+    return write_arff(
+        dest,
+        "psm",
+        names,
+        rows,
+        [
+            ("provider", "psm"),
+            ("kind", kind),
+            ("source", parts["train"]["source"]),
+            ("repo", spec["repo"]),
+            ("commit", spec["commit"]),
+            ("license", spec["license"]),
+            ("rows", str(len(rows))),
+            ("dropped_missing", str(spec["dropped_missing"])),
+            ("dropped_overlap", str(spec["dropped_overlap"])),
+            ("anomaly", "test_label 1 -> class -1, otherwise 0; train is class 0"),
+            ("time", "seconds since the first kept minute of this file"),
+            ("time_origin_minute", origin),
+        ],
+    )
+
+
+def smoke_psm(spec: dict) -> None:
+    folder = probe_dir("psm")
+    dest = ensure_inside(folder / "psm.arff", folder)
+    write_psm_cut(dest, spec, "smoke")
+    table = load_arff(dest)
+    labels = set(table.labels)
+    if -1 not in labels or 0 not in labels:
+        raise ProviderError(f"{dest.name}: classes are {sorted(labels)}, expected -1 and 0")
+    if table.n_features != int(spec["features"]):
+        raise ProviderError(f"{dest.name}: expected {spec['features']} features, got {table.n_features}")
+    if table.n_rows != int(spec["rows"]):
+        raise ProviderError(f"{dest.name}: expected {spec['rows']} rows, got {table.n_rows}")
+    assert_time_attribute(table, spec["time_attribute"], monotonic=True)
+    print(
+        f"smoke psm: {table.n_rows} rows, classes {sorted(labels)}, time 0..{int(table.times[-1])}",
+        flush=True,
+    )
+
+
+def eval_psm(spec: dict) -> None:
+    entry = psm_parts(spec)["train"]
+    path = ensure_inside(ROOT / entry["output"], ROOT / "external")
+    if not path.is_file():
+        raise ProviderError(f"missing {entry['output']} (run providers/fetch.py psm)")
+    table = load_arff(path)
+    expected = int(spec["rows"])
+    if table.n_rows != expected or comment_int(table, "rows") != expected:
+        raise ProviderError(f"{path.name}: expected {expected} rows, found {table.n_rows}")
+    if table.n_features != int(spec["features"]):
+        raise ProviderError(f"{path.name}: expected {spec['features']} features, got {table.n_features}")
+    labels = set(table.labels)
+    if -1 not in labels or 0 not in labels:
+        raise ProviderError(f"{path.name}: classes are {sorted(labels)}, expected -1 and 0")
+    assert_time_attribute(table, spec["time_attribute"], monotonic=True)
+    print(f"eval psm: {path.name} {table.n_rows} rows", flush=True)
+
+
+def read_npy_f64(path: Path) -> tuple[int, int, list[float]]:
+    """C-contiguous little-endian float64 matrix. No numpy."""
+    import ast
+    import struct
+
+    blob = path.read_bytes()
+    if blob[:6] != b"\x93NUMPY":
+        raise ProviderError(f"{path.name}: not a .npy file")
+    major = blob[6]
+    if major == 1:
+        header_len = struct.unpack_from("<H", blob, 8)[0]
+        start = 10
+    elif major in (2, 3):
+        header_len = struct.unpack_from("<I", blob, 8)[0]
+        start = 12
+    else:
+        raise ProviderError(f"{path.name}: unsupported npy version {major}")
+    header = blob[start : start + header_len].decode("latin1")
+    try:
+        meta = ast.literal_eval(header.strip())
+    except (SyntaxError, ValueError) as exc:
+        raise ProviderError(f"{path.name}: bad npy header") from exc
+    if meta.get("descr") != "<f8":
+        raise ProviderError(f"{path.name}: expected <f8, got {meta.get('descr')!r}")
+    if meta.get("fortran_order"):
+        raise ProviderError(f"{path.name}: Fortran order is not supported")
+    shape = meta.get("shape")
+    if not isinstance(shape, tuple) or len(shape) != 2:
+        raise ProviderError(f"{path.name}: expected a 2-d array, got {shape!r}")
+    rows, cols = int(shape[0]), int(shape[1])
+    payload = blob[start + header_len :]
+    expected = rows * cols * 8
+    if len(payload) != expected:
+        raise ProviderError(f"{path.name}: payload {len(payload)} bytes, expected {expected}")
+    values = list(struct.unpack("<" + "d" * (rows * cols), payload))
+    if any(value != value or value == float("inf") or value == float("-inf") for value in values):
+        raise ProviderError(f"{path.name}: non-finite value")
+    return rows, cols, values
+
+
+def telemanom_label_entry(spec: dict) -> dict:
+    entry = next((item for item in spec["files"] if item.get("role") == "labels"), None)
+    if entry is None:
+        raise ProviderError("telemanom: missing labels file")
+    return entry
+
+
+def telemanom_channel_ids(spec: dict) -> list[str]:
+    ids: list[str] = []
+    for entry in spec["files"]:
+        if entry.get("role") == "labels":
+            continue
+        if entry["id"] not in ids:
+            ids.append(entry["id"])
+    return ids
+
+
+def telemanom_parts(spec: dict, channel_id: str) -> dict[str, dict]:
+    parts = {entry["role"]: entry for entry in spec["files"] if entry.get("id") == channel_id}
+    for role in ("train", "test"):
+        if role not in parts:
+            raise ProviderError(f"telemanom {channel_id}: missing {role}")
+    return parts
+
+
+def read_telemanom_windows(path: Path, channel_id: str, spacecraft: str, test_rows: int) -> list[tuple[int, int]]:
+    import ast
+    import csv
+
+    matches = []
+    with path.open(newline="") as handle:
+        reader = csv.DictReader(handle)
+        for record in reader:
+            if record.get("chan_id") == channel_id:
+                matches.append(record)
+    if len(matches) != 1:
+        raise ProviderError(f"{path.name}: expected one row for {channel_id}, found {len(matches)}")
+    record = matches[0]
+    if record.get("spacecraft") != spacecraft:
+        raise ProviderError(f"{path.name}: {channel_id} spacecraft {record.get('spacecraft')!r} != {spacecraft}")
+    if int(record["num_values"]) != test_rows:
+        raise ProviderError(
+            f"{path.name}: {channel_id} num_values {record['num_values']} != test rows {test_rows}"
+        )
+    try:
+        raw = ast.literal_eval(record["anomaly_sequences"])
+    except (SyntaxError, ValueError) as exc:
+        raise ProviderError(f"{path.name}: {channel_id} anomaly_sequences {record['anomaly_sequences']!r}") from exc
+    windows: list[tuple[int, int]] = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ProviderError(f"{path.name}: {channel_id} window {item!r}")
+        start, end = int(item[0]), int(item[1])
+        if start < 0 or end < start or end >= test_rows:
+            raise ProviderError(f"{path.name}: {channel_id} window [{start}, {end}] outside 0..{test_rows - 1}")
+        windows.append((start, end))
+    if not windows:
+        raise ProviderError(f"{path.name}: {channel_id} has no anomaly window")
+    return windows
+
+
+def matrix_rows(values: list[float], rows: int, cols: int) -> list[list[str]]:
+    out: list[list[str]] = []
+    for index in range(rows):
+        start = index * cols
+        out.append([format(values[start + offset], ".16g") for offset in range(cols)])
+    return out
+
+
+def iter_telemanom_rows(train_path: Path, test_path: Path, label_path: Path, spec: dict, channel_id: str):
+    parts = telemanom_parts(spec, channel_id)
+    features = int(parts["train"]["features"])
+    train_rows, train_cols, train_vals = read_npy_f64(train_path)
+    test_rows, test_cols, test_vals = read_npy_f64(test_path)
+    if train_cols != features or test_cols != features:
+        raise ProviderError(f"{channel_id}: expected {features} features, got train {train_cols} test {test_cols}")
+    if train_rows != int(parts["train"]["rows"]) or test_rows != int(parts["test"]["rows"]):
+        raise ProviderError(
+            f"{channel_id}: shapes train {train_rows} test {test_rows}, "
+            f"manifest {parts['train']['rows']} / {parts['test']['rows']}"
+        )
+    windows = read_telemanom_windows(label_path, channel_id, parts["train"]["spacecraft"], test_rows)
+    negative = str(int(spec["negative_class"]))
+    positive = str(int(spec["positive_class"]))
+    for row in matrix_rows(train_vals, train_rows, train_cols):
+        yield row + [negative]
+    anomaly = [False] * test_rows
+    for start, end in windows:
+        for index in range(start, end + 1):
+            anomaly[index] = True
+    for row, flag in zip(matrix_rows(test_vals, test_rows, test_cols), anomaly):
+        yield row + [positive if flag else negative]
+
+
+def download_telemanom_channel(spec: dict, channel_id: str) -> tuple[Path, Path, Path, dict]:
+    labels = telemanom_label_entry(spec)
+    parts = telemanom_parts(spec, channel_id)
+    label_path = download_listed("telemanom", labels)
+    train_path = download_listed("telemanom", parts["train"])
+    test_path = download_listed("telemanom", parts["test"])
+    return train_path, test_path, label_path, parts
+
+
+def write_telemanom_cut(dest: Path, spec: dict, channel_id: str, kind: str) -> int:
+    train_path, test_path, label_path, parts = download_telemanom_channel(spec, channel_id)
+    rows = list(iter_telemanom_rows(train_path, test_path, label_path, spec, channel_id))
+    expected = int(parts["train"]["rows"]) + int(parts["test"]["rows"])
+    if len(rows) != expected:
+        raise ProviderError(f"{channel_id}: parsed {len(rows)} rows, manifest expects {expected}")
+    features = int(parts["train"]["features"])
+    return write_arff(
+        dest,
+        channel_id.replace("-", "_"),
+        [f"f{i}" for i in range(features)],
+        rows,
+        [
+            ("provider", "telemanom"),
+            ("kind", kind),
+            ("channel", parts["train"]["channel"]),
+            ("spacecraft", parts["train"]["spacecraft"]),
+            ("source", parts["train"]["source"]),
+            ("repo", spec["repo"]),
+            ("commit", spec["commit"]),
+            ("mirror", spec["mirror"]),
+            ("mirror_commit", spec["mirror_commit"]),
+            ("license", spec["license"]),
+            ("rows", str(len(rows))),
+            ("train_rows", str(parts["train"]["rows"])),
+            ("test_rows", str(parts["test"]["rows"])),
+            ("anomaly", "inclusive test windows -> class -1, otherwise 0; train is class 0"),
+            ("clock", "anonymized; row order is the stream"),
+            ("scaled", "source values already in [-1, 1]"),
+        ],
+    )
+
+
+def assert_telemanom_table(table: ArffTable, spec: dict, channel_id: str) -> None:
+    parts = telemanom_parts(spec, channel_id)
+    expected_rows = int(parts["train"]["rows"]) + int(parts["test"]["rows"])
+    if table.n_rows != expected_rows or comment_int(table, "rows") != expected_rows:
+        raise ProviderError(f"{table.path}: expected {expected_rows} rows, found {table.n_rows}")
+    if table.n_features != int(parts["train"]["features"]):
+        raise ProviderError(
+            f"{table.path}: expected {parts['train']['features']} features, got {table.n_features}"
+        )
+    labels = set(table.labels)
+    if -1 not in labels or 0 not in labels:
+        raise ProviderError(f"{table.path}: classes are {sorted(labels)}, expected -1 and 0")
+    if table.times is not None:
+        raise ProviderError(f"{table.path}: telemanom has no time column")
+    train_rows = int(parts["train"]["rows"])
+    if any(label != 0 for label in table.labels[:train_rows]):
+        raise ProviderError(f"{table.path}: train rows are not all class 0")
+
+
+def smoke_telemanom(spec: dict) -> None:
+    folder = probe_dir("telemanom")
+    channel_id = spec["smoke_channel"]
+    dest = ensure_inside(folder / f"{channel_id}.arff", folder)
+    write_telemanom_cut(dest, spec, channel_id, "smoke")
+    table = load_arff(dest)
+    assert_telemanom_table(table, spec, channel_id)
+    print(f"smoke telemanom: {channel_id} {table.n_rows} rows, classes {sorted(set(table.labels))}", flush=True)
+
+
+def eval_telemanom(spec: dict) -> None:
+    expected = {
+        ensure_inside(ROOT / telemanom_parts(spec, channel_id)["train"]["output"], ROOT / "external")
+        for channel_id in telemanom_channel_ids(spec)
+    }
+    for path in sorted(expected):
+        if not path.is_file():
+            raise ProviderError(f"missing {path.relative_to(ROOT)} (run providers/fetch.py telemanom)")
+    found = set()
+    for folder_name in ("smap", "msl"):
+        folder = ROOT / "external" / folder_name
+        if folder.is_dir():
+            found.update(path.resolve() for path in folder.glob("*.arff"))
+    if found != expected:
+        missing = sorted(str(path.relative_to(ROOT)) for path in expected - found)
+        extra = sorted(str(path.relative_to(ROOT)) for path in found - expected)
+        raise ProviderError(f"telemanom files mismatch, missing={missing}, extra={extra}")
+    for channel_id in telemanom_channel_ids(spec):
+        path = ensure_inside(ROOT / telemanom_parts(spec, channel_id)["train"]["output"], ROOT / "external")
+        table = load_arff(path)
+        assert_telemanom_table(table, spec, channel_id)
+        print(f"eval telemanom: {path.relative_to(ROOT)} {table.n_rows} rows", flush=True)
+
+
+def calit2_parts(spec: dict) -> tuple[dict, dict]:
+    data = next((entry for entry in spec["files"] if entry.get("role") == "data"), None)
+    events = next((entry for entry in spec["files"] if entry.get("role") == "events"), None)
+    if data is None or events is None:
+        raise ProviderError("calit2 manifest must list role data and role events")
+    return data, events
+
+
+def parse_calit2(data_path: Path, events_path: Path, spec: dict) -> tuple[list[str], list[list[str]], str]:
+    from datetime import datetime
+
+    slots: dict[tuple[str, str], dict[str, str]] = {}
+    order: list[tuple[str, str]] = []
+    with data_path.open(encoding="utf-8") as handle:
+        for line_no, line in enumerate(handle, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            cols = [part.strip() for part in stripped.split(",")]
+            if len(cols) != 4:
+                raise ProviderError(f"{data_path.name}:{line_no}: expected 4 fields, got {len(cols)}")
+            flow, date, stamp, count = cols
+            if flow not in {"7", "9"}:
+                raise ProviderError(f"{data_path.name}:{line_no}: flow {flow!r} is not 7 or 9")
+            try:
+                int(count)
+            except ValueError as exc:
+                raise ProviderError(f"{data_path.name}:{line_no}: count {count!r} is not an integer") from exc
+            key = (date, stamp)
+            if key not in slots:
+                order.append(key)
+                slots[key] = {}
+            if flow in slots[key]:
+                raise ProviderError(f"{data_path.name}:{line_no}: duplicate flow {flow} for {date} {stamp}")
+            slots[key][flow] = count
+    if len(order) != int(spec["rows"]):
+        raise ProviderError(f"{data_path.name}: {len(order)} slots, manifest expects {spec['rows']}")
+    stamps = []
+    for date, stamp in order:
+        if set(slots[(date, stamp)]) != {"7", "9"}:
+            raise ProviderError(f"{data_path.name}: slot {date} {stamp} is missing a flow")
+        try:
+            stamps.append(datetime.strptime(date + " " + stamp, "%m/%d/%y %H:%M:%S"))
+        except ValueError as exc:
+            raise ProviderError(f"{data_path.name}: bad stamp {date} {stamp}") from exc
+    windows = []
+    with events_path.open(encoding="utf-8") as handle:
+        for line_no, line in enumerate(handle, start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split(",", 3)
+            if len(parts) < 3:
+                raise ProviderError(f"{events_path.name}:{line_no}: expected date, begin, end")
+            try:
+                begin = datetime.strptime(parts[0] + " " + parts[1], "%m/%d/%y %H:%M:%S")
+                end = datetime.strptime(parts[0] + " " + parts[2], "%m/%d/%y %H:%M:%S")
+            except ValueError as exc:
+                raise ProviderError(f"{events_path.name}:{line_no}: bad window") from exc
+            if end < begin:
+                raise ProviderError(f"{events_path.name}:{line_no}: window ends before it starts")
+            windows.append((begin, end))
+    if len(windows) != int(spec["events"]):
+        raise ProviderError(f"{events_path.name}: {len(windows)} events, manifest expects {spec['events']}")
+    origin = stamps[0]
+    names = ["in_count", "out_count", spec["time_attribute"]]
+    negative = str(int(spec["negative_class"]))
+    positive = str(int(spec["positive_class"]))
+    rows: list[list[str]] = []
+    anomalies = 0
+    previous = 0
+    for index, ((date, stamp), when) in enumerate(zip(order, stamps), start=1):
+        seconds = int((when - origin).total_seconds())
+        if seconds < previous:
+            raise ProviderError(f"calit2: slot {index} time {seconds} is before {previous}")
+        previous = seconds
+        flagged = any(begin <= when <= end for begin, end in windows)
+        if flagged:
+            anomalies += 1
+        pair = slots[(date, stamp)]
+        rows.append([pair["9"], pair["7"], str(seconds), positive if flagged else negative])
+    if anomalies != int(spec["anomaly_rows"]):
+        raise ProviderError(f"calit2: {anomalies} event slots, manifest expects {spec['anomaly_rows']}")
+    return names, rows, origin.strftime("%m/%d/%y %H:%M:%S")
+
+
+def smoke_calit2(spec: dict) -> None:
+    folder = probe_dir("calit2")
+    data_entry, events_entry = calit2_parts(spec)
+    data_src = download_listed("calit2", data_entry)
+    events_src = download_listed("calit2", events_entry)
+    names, rows, origin = parse_calit2(data_src, events_src, spec)
+    dest = ensure_inside(folder / "calit2.arff", folder)
+    write_arff(
+        dest,
+        "calit2",
+        names,
+        rows,
+        [
+            ("provider", "calit2"),
+            ("kind", "smoke"),
+            ("source", data_entry["source"]),
+            ("events", events_entry["source"]),
+            ("time", "seconds since the first slot of this file"),
+            ("time_origin", origin),
+        ],
+    )
+    table = load_arff(dest)
+    labels = set(table.labels)
+    if -1 not in labels or 0 not in labels:
+        raise ProviderError(f"{dest.name}: classes are {sorted(labels)}, expected -1 and 0")
+    if table.n_features != int(spec["features"]):
+        raise ProviderError(f"{dest.name}: expected {spec['features']} features, got {table.n_features}")
+    if table.n_rows != int(spec["rows"]):
+        raise ProviderError(f"{dest.name}: expected {spec['rows']} rows, got {table.n_rows}")
+    assert_time_attribute(table, spec["time_attribute"], monotonic=True)
+    print(
+        f"smoke calit2: {table.n_rows} rows, classes {sorted(labels)}, time 0..{int(table.times[-1])}",
+        flush=True,
+    )
+
+
+def eval_calit2(spec: dict) -> None:
+    data_entry, _events = calit2_parts(spec)
+    path = ensure_inside(ROOT / data_entry["output"], ROOT / "external")
+    if not path.is_file():
+        raise ProviderError(f"missing {data_entry['output']} (run providers/fetch.py calit2)")
+    table = load_arff(path)
+    expected = int(spec["rows"])
+    if table.n_rows != expected or comment_int(table, "rows") != expected:
+        raise ProviderError(f"{path.name}: expected {expected} rows, found {table.n_rows}")
+    if table.n_features != int(spec["features"]):
+        raise ProviderError(f"{path.name}: expected {spec['features']} features, got {table.n_features}")
+    labels = set(table.labels)
+    if -1 not in labels or 0 not in labels:
+        raise ProviderError(f"{path.name}: classes are {sorted(labels)}, expected -1 and 0")
+    if sum(1 for label in table.labels if label == -1) != int(spec["anomaly_rows"]):
+        raise ProviderError(f"{path.name}: anomaly count does not match the manifest")
+    assert_time_attribute(table, spec["time_attribute"], monotonic=True)
+    print(f"eval calit2: {path.name} {table.n_rows} rows", flush=True)
+
+
 SMOKE = {
     "sesame": smoke_sesame,
     "munich": smoke_munich,
@@ -1379,6 +1973,9 @@ SMOKE = {
     "powersupply": smoke_powersupply,
     "gecco": smoke_gecco,
     "smd": smoke_smd,
+    "psm": smoke_psm,
+    "telemanom": smoke_telemanom,
+    "calit2": smoke_calit2,
 }
 EVAL = {
     "sesame": eval_sesame,
@@ -1388,6 +1985,9 @@ EVAL = {
     "powersupply": eval_powersupply,
     "gecco": eval_gecco,
     "smd": eval_smd,
+    "psm": eval_psm,
+    "telemanom": eval_telemanom,
+    "calit2": eval_calit2,
 }
 
 

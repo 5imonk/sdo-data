@@ -509,3 +509,203 @@ bytes = 57400
 blob = "46242ec08583cddd5f08dcfe3191cef3f5a88624"
 rows = 28700
 output = "external/smd/machine_3_1.arff"
+
+# PSM: timestamp_(min) plus feature_0..feature_24. Train then test.
+# The last train row and the first test row are the same minute and the
+# same features; drop that duplicate test row. Train rows with an empty
+# sensor are dropped (load_arff cannot read an empty cell). time is
+# minutes times 60, whole seconds since the first kept stamp.
+# Data license is CC BY 4.0 in data/LICENSE. Code in the repo is BSD-3.
+[providers.psm]
+task = "outlier"
+license = "CC-BY-4.0"
+license_url = "https://creativecommons.org/licenses/by/4.0/"
+repo = "https://github.com/eBay/RANSynCoders"
+commit = "948e61eb579815ff2a6bce721332d8220d59ca47"
+features = 25
+time_column = "timestamp_(min)"
+time_attribute = "time"
+positive_value = 1
+positive_class = -1
+negative_class = 0
+source_train_rows = 132481
+source_test_rows = 87841
+dropped_missing = 2697
+dropped_overlap = 1
+rows = 217624
+header = [
+  "timestamp_(min)",
+  "feature_0",
+  "feature_1",
+  "feature_2",
+  "feature_3",
+  "feature_4",
+  "feature_5",
+  "feature_6",
+  "feature_7",
+  "feature_8",
+  "feature_9",
+  "feature_10",
+  "feature_11",
+  "feature_12",
+  "feature_13",
+  "feature_14",
+  "feature_15",
+  "feature_16",
+  "feature_17",
+  "feature_18",
+  "feature_19",
+  "feature_20",
+  "feature_21",
+  "feature_22",
+  "feature_23",
+  "feature_24",
+]
+
+[[providers.psm.files]]
+id = "psm"
+role = "train"
+source = "train.csv"
+url = "https://raw.githubusercontent.com/eBay/RANSynCoders/948e61eb579815ff2a6bce721332d8220d59ca47/data/train.csv"
+bytes = 63628087
+md5 = "49d023f7cf263af866219bbcf2c4d861"
+blob = "833b8ccd9176c6668f18778be5fa15ab02ed6382"
+rows = 132481
+output = "external/psm.arff"
+
+[[providers.psm.files]]
+id = "psm"
+role = "test"
+source = "test.csv"
+url = "https://raw.githubusercontent.com/eBay/RANSynCoders/948e61eb579815ff2a6bce721332d8220d59ca47/data/test.csv"
+bytes = 42523490
+md5 = "1cc9c84adcdea4d369cb35c2d3fa7395"
+blob = "3d9eaf2c8918030448d91d375a25f39e21173327"
+rows = 87841
+output = "external/psm.arff"
+
+[[providers.psm.files]]
+id = "psm"
+role = "test_label"
+source = "test_label.csv"
+url = "https://raw.githubusercontent.com/eBay/RANSynCoders/948e61eb579815ff2a6bce721332d8220d59ca47/data/test_label.csv"
+bytes = 966273
+md5 = "08e6e6b11015fd7dc367112468b7b11e"
+blob = "e2cfa4ec10ba32ccbe0ea071e7a6be86be06cdd5"
+rows = 87841
+output = "external/psm.arff"
+
+# SMAP A-1 and MSL F-7. Original S3 data.zip returns 403; Kaggle needs a
+# login. Arrays are the original C-contiguous float64 .npy files from the
+# BSD-3 Hugging Face mirror appleparan/telemanom at 2d22e10. Labels stay
+# labeled_anomalies.csv from khundman/telemanom. Wall clock is anonymized:
+# no time column. Values are already in [-1, 1]; sdo-eval still min-maxes.
+# Anomaly windows are 0-based inclusive indices on the test half only.
+[providers.telemanom]
+task = "outlier"
+license = "BSD-3-Clause"
+license_url = "https://opensource.org/licenses/BSD-3-Clause"
+repo = "https://github.com/khundman/telemanom"
+commit = "2e6c5b6c3558e7835601519b7bdef37c649bdbdc"
+mirror = "https://huggingface.co/datasets/appleparan/telemanom"
+mirror_commit = "2d22e1061be83a88b7b9e48df35163d5147adc9d"
+positive_class = -1
+negative_class = 0
+smoke_channel = "A-1"
+
+[[providers.telemanom.files]]
+id = "labels"
+role = "labels"
+source = "labeled_anomalies.csv"
+url = "https://raw.githubusercontent.com/khundman/telemanom/2e6c5b6c3558e7835601519b7bdef37c649bdbdc/labeled_anomalies.csv"
+bytes = 3956
+md5 = "c54f6c09f44410763e33aac7329d769a"
+blob = "f71a13d46690b1b7f58b12bb51ea7405175ecab4"
+output = "external/smap/A-1.arff"
+
+[[providers.telemanom.files]]
+id = "A-1"
+channel = "A-1"
+spacecraft = "SMAP"
+role = "train"
+source = "data/data/train/A-1.npy"
+url = "https://huggingface.co/datasets/appleparan/telemanom/resolve/2d22e1061be83a88b7b9e48df35163d5147adc9d/data/data/train/A-1.npy"
+bytes = 576128
+md5 = "62610c0185a465169ebac4e847c6107b"
+rows = 2880
+features = 25
+output = "external/smap/A-1.arff"
+
+[[providers.telemanom.files]]
+id = "A-1"
+channel = "A-1"
+spacecraft = "SMAP"
+role = "test"
+source = "data/data/test/A-1.npy"
+url = "https://huggingface.co/datasets/appleparan/telemanom/resolve/2d22e1061be83a88b7b9e48df35163d5147adc9d/data/data/test/A-1.npy"
+bytes = 1728128
+md5 = "2b98a4482850e912c987d3d6eabdd94c"
+rows = 8640
+features = 25
+output = "external/smap/A-1.arff"
+
+[[providers.telemanom.files]]
+id = "F-7"
+channel = "F-7"
+spacecraft = "MSL"
+role = "train"
+source = "data/data/train/F-7.npy"
+url = "https://huggingface.co/datasets/appleparan/telemanom/resolve/2d22e1061be83a88b7b9e48df35163d5147adc9d/data/data/train/F-7.npy"
+bytes = 1104968
+md5 = "25c488b38d4721d229df9de452561da8"
+rows = 2511
+features = 55
+output = "external/msl/F-7.arff"
+
+[[providers.telemanom.files]]
+id = "F-7"
+channel = "F-7"
+spacecraft = "MSL"
+role = "test"
+source = "data/data/test/F-7.npy"
+url = "https://huggingface.co/datasets/appleparan/telemanom/resolve/2d22e1061be83a88b7b9e48df35163d5147adc9d/data/data/test/F-7.npy"
+bytes = 2223888
+md5 = "cdf91dc2c24e065c4d919b0af34cb97a"
+rows = 5054
+features = 55
+output = "external/msl/F-7.arff"
+
+# CalIt2: two raw rows per half hour (flow 7 = out, 9 = in). Join to
+# in_count, out_count, time. Event windows in CalIt2.events become -1.
+# time is whole seconds since the first slot.
+[providers.calit2]
+task = "outlier"
+license = "CC-BY-4.0"
+license_url = "https://creativecommons.org/licenses/by/4.0/"
+record = "https://archive.ics.uci.edu/dataset/156/calit2+building+people+counts"
+doi = "10.24432/C5NG78"
+features = 2
+time_attribute = "time"
+positive_class = -1
+negative_class = 0
+rows = 5040
+anomaly_rows = 206
+events = 30
+
+[[providers.calit2.files]]
+id = "calit2"
+role = "data"
+source = "CalIt2.data"
+url = "https://archive.ics.uci.edu/ml/machine-learning-databases/event-detection/CalIt2.data"
+bytes = 223402
+md5 = "268158c149d0a24059981cf68d8608e7"
+output = "external/calit2.arff"
+
+[[providers.calit2.files]]
+id = "calit2"
+role = "events"
+source = "CalIt2.events"
+url = "https://archive.ics.uci.edu/ml/machine-learning-databases/event-detection/CalIt2.events"
+bytes = 1142
+md5 = "00f9f9c69816a741870cee3770c77178"
+output = "external/calit2.arff"

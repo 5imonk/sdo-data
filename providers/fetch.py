@@ -261,6 +261,62 @@ def build_smd(spec: dict) -> None:
         print(f"wrote {parts['train']['output']} ({written} rows)", flush=True)
 
 
+def build_psm(spec: dict) -> None:
+    dest = output_path(smoke.psm_parts(spec)["train"]["output"])
+    written = smoke.write_psm_cut(dest, spec, "cut")
+    print(f"wrote {smoke.psm_parts(spec)['train']['output']} ({written} rows)", flush=True)
+
+
+def build_telemanom(spec: dict) -> None:
+    expected = {
+        smoke.telemanom_parts(spec, channel_id)["train"]["output"]
+        for channel_id in smoke.telemanom_channel_ids(spec)
+    }
+    for folder_name in ("smap", "msl"):
+        folder = smoke.ensure_inside(ROOT / "external" / folder_name, ROOT / "external")
+        folder.mkdir(parents=True, exist_ok=True)
+        for existing in folder.glob("*.arff"):
+            rel = str(existing.relative_to(ROOT))
+            if rel not in expected:
+                existing.unlink()
+                print(f"removed stale {rel}", flush=True)
+    for channel_id in smoke.telemanom_channel_ids(spec):
+        parts = smoke.telemanom_parts(spec, channel_id)
+        dest = output_path(parts["train"]["output"])
+        written = smoke.write_telemanom_cut(dest, spec, channel_id, "cut")
+        print(f"wrote {parts['train']['output']} ({written} rows)", flush=True)
+
+
+def build_calit2(spec: dict) -> None:
+    data_entry, events_entry = smoke.calit2_parts(spec)
+    data_src = smoke.download_listed("calit2", data_entry)
+    events_src = smoke.download_listed("calit2", events_entry)
+    names, rows, origin = smoke.parse_calit2(data_src, events_src, spec)
+    dest = output_path(data_entry["output"])
+    written = smoke.write_arff(
+        dest,
+        data_entry["id"],
+        names,
+        rows,
+        [
+            ("provider", "calit2"),
+            ("task", spec["task"]),
+            ("source", data_entry["source"]),
+            ("events", events_entry["source"]),
+            ("record", spec["record"]),
+            ("license", spec["license"]),
+            ("rows", str(len(rows))),
+            ("anomaly", "slot inside a CalIt2.events window -> class -1, otherwise 0"),
+            ("time", "seconds since the first slot of this file"),
+            ("time_origin", origin),
+        ],
+    )
+    if written != int(spec["rows"]):
+        dest.unlink(missing_ok=True)
+        raise smoke.ProviderError(f"calit2: wrote {written} rows, manifest expects {spec['rows']}")
+    print(f"wrote {data_entry['output']} ({written} rows)", flush=True)
+
+
 BUILDERS = {
     "sesame": build_sesame,
     "munich": build_munich,
@@ -269,6 +325,9 @@ BUILDERS = {
     "powersupply": build_powersupply,
     "gecco": build_gecco,
     "smd": build_smd,
+    "psm": build_psm,
+    "telemanom": build_telemanom,
+    "calit2": build_calit2,
 }
 
 

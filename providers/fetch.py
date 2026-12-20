@@ -34,23 +34,23 @@ def build_sesame(spec: dict) -> None:
             size=int(entry["bytes"]),
             md5=entry["md5"],
         )
-        # Single pass: validate the running id and emit feature rows at once.
-        body_iter, state = smoke.iter_sesame_body_validated(src, id_column, cap)
+        # Check the running id on the kept rows before the column is dropped.
+        fields, rows, exhausted = smoke.source_exhausted_sesame(src, id_column, cap)
         dest = output_path(entry["output"])
         written = smoke.write_arff(
             dest,
             entry["id"],
-            [f"f{i}" for i in range(state["fields"] - 2)],
-            body_iter,
+            [f"f{i}" for i in range(fields - 2)],
+            smoke.open_sesame_body(src, id_column, rows),
             [
                 ("provider", "sesame"),
                 ("task", spec["task"]),
                 ("source", entry["source"]),
                 ("record", spec["record"]),
                 ("license", spec["license"]),
-                ("rows", str(state["kept"])),
+                ("rows", str(rows)),
                 ("row_cap", str(cap)),
-                ("source_exhausted", "true" if state["exhausted"] else "false"),
+                ("source_exhausted", "true" if exhausted else "false"),
                 ("id_column_dropped", "0"),
                 (
                     "id_check",
@@ -58,11 +58,9 @@ def build_sesame(spec: dict) -> None:
                 ),
             ],
         )
-        if written != state["kept"]:
+        if written != rows:
             dest.unlink(missing_ok=True)
-            raise smoke.ProviderError(
-                f"{entry['output']}: wrote {written} rows, scan kept {state['kept']}"
-            )
+            raise smoke.ProviderError(f"{entry['output']}: wrote {written} rows, scan kept {rows}")
         print(f"wrote {entry['output']} ({written} rows)", flush=True)
 
 

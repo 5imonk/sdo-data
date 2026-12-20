@@ -514,45 +514,6 @@ def open_sesame_body(path: Path, id_column: int, max_rows: int):
             yield [tok for i, tok in enumerate(cols) if i != id_column]
 
 
-def iter_sesame_body_validated(path: Path, id_column: int, max_rows: int):
-    """Yield feature tokens (id dropped) while validating the running index.
-
-    Returns a tuple ``(iterator, state)`` where ``state`` is a dict filled
-    during iteration with ``fields``, ``kept`` and ``exhausted``.
-    The source is read exactly once.
-    """
-    state: dict = {"fields": 0, "kept": 0, "exhausted": False}
-
-    def gen():
-        with path.open(encoding="utf-8", newline="") as handle:
-            for line in handle:
-                if state["kept"] >= max_rows:
-                    state["exhausted"] = True
-                    return
-                cols = line.split()
-                if not cols:
-                    continue
-                if state["fields"] == 0:
-                    state["fields"] = len(cols)
-                elif len(cols) != state["fields"]:
-                    raise ProviderError(
-                        f"{path.name}: row {state['kept']} has {len(cols)} fields, expected {state['fields']}"
-                    )
-                if id_column < 0 or id_column >= len(cols) - 1:
-                    raise ProviderError(f"id column {id_column} is not a feature column")
-                running_index(cols[id_column], state["kept"])
-                body = [tok for i, tok in enumerate(cols) if i != id_column]
-                if len(body) < 2:
-                    raise ProviderError(
-                        f"sesame row {state['kept']}: nothing left after dropping the id"
-                    )
-                state["kept"] += 1
-                yield body
-            state["exhausted"] = True
-
-    return gen(), state
-
-
 def comment_int(table: ArffTable, key: str) -> int:
     try:
         return int(table.comments[key])
